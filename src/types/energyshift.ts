@@ -223,3 +223,63 @@ export interface DraftJobResponse {
   warnings?: string[];
   error?: string;
 }
+
+export interface CopilotUpdateTariffRangeOp {
+  type: 'update_tariff_range';
+  startSlot: number; // inclusive
+  endSlot: number;   // exclusive
+  pricePerKwh: number;
+  tier?: TariffTier;
+  periodLabel?: string;
+}
+
+export interface CopilotUpdateJobOp {
+  type: 'update_job';
+  jobId: string;
+  name?: string;
+  duration?: number;
+  energyPerSlot?: number;
+  earliestStart?: number;
+  dueTime?: number;
+  locked?: boolean;
+  started?: boolean;
+  fixedStartSlot?: number | null;
+}
+
+export interface CopilotAddJobOp {
+  type: 'add_job';
+  job: {
+    id?: string;
+    name: string;
+    duration: number;
+    energyPerSlot: number;
+    earliestStart: number;
+    dueTime: number;
+    locked?: boolean;
+    started?: boolean;
+    fixedStartSlot?: number | null;
+    notes?: string;
+  };
+}
+
+export type CopilotPatchOperation =
+  | CopilotUpdateTariffRangeOp
+  | CopilotUpdateJobOp
+  | CopilotAddJobOp;
+
+export interface CopilotProposal {
+  summary: string;
+  explanation: string;
+  operations: CopilotPatchOperation[];
+  changePreviews: string[];
+  warnings: string[];
+}
+
+export interface CopilotResponse {
+  ok: boolean;
+  source: 'gemini' | 'deterministic-fallback';
+  unsupported?: boolean;
+  proposal?: CopilotProposal;
+  warnings?: string[];
+  error?: string;
+}

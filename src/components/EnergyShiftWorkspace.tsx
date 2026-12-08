@@ -23,10 +23,15 @@ import { AcceptExportBar } from './AcceptExportBar';
 import { CsvModal } from './CsvModal';
 import { DraftJobModal } from './DraftJobModal';
 import { ExplanationPanel } from './ExplanationPanel';
+import { GuidedDemoBar } from './GuidedDemoBar';
 import { InfeasibilityPanel } from './InfeasibilityPanel';
 import { JobsEditor } from './JobsEditor';
 import { MethodologyDrawer } from './MethodologyDrawer';
 import { MetricsCards } from './MetricsCards';
+import {
+  ScenarioCopilot,
+  type CopilotAppliedSummary,
+} from './ScenarioCopilot';
 import { ScheduleTimeline } from './ScheduleTimeline';
 import { TariffAndMachineEditor } from './TariffAndMachineEditor';
 import { formatCurrency } from './uiHelpers';
@@ -69,8 +74,12 @@ export function EnergyShiftWorkspace({
   const [isCsvModalOpen, setIsCsvModalOpen] = useState(false);
   const [isDraftModalOpen, setIsDraftModalOpen] = useState(false);
   const [isHelpOpen, setIsHelpOpen] = useState(false);
+  const [copilotPrompt, setCopilotPrompt] = useState('');
+  const [appliedCopilotSummary, setAppliedCopilotSummary] =
+    useState<CopilotAppliedSummary | null>(null);
 
   const explicitRecalcRef = useRef(false);
+  const copilotInputRef = useRef<HTMLTextAreaElement | null>(null);
   const flashTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -189,6 +198,7 @@ export function EnergyShiftWorkspace({
     const fp = data.computeInputFingerprint(cloned);
     setScenario(cloned);
     setSelectedJobId(null);
+    setAppliedCopilotSummary(null);
     const exactAccepted =
       acceptedHistory.find(
         (rec) => rec.scenarioId === cloned.id && rec.inputFingerprint === fp
@@ -207,6 +217,7 @@ export function EnergyShiftWorkspace({
     setScenario(cloned);
     setPersistedFingerprint(fp);
     setSelectedJobId(null);
+    setAppliedCopilotSummary(null);
     const exactAccepted =
       acceptedHistory.find(
         (rec) => rec.scenarioId === cloned.id && rec.inputFingerprint === fp
@@ -322,12 +333,60 @@ export function EnergyShiftWorkspace({
     showToast(`Added drafted job ${job.id} (${job.name}).`, 'emerald');
   };
 
+  const handleApplyCopilotProposal = (
+    nextScenario: ScenarioData,
+    appliedInfo: {
+      summary: string;
+      source: 'gemini' | 'deterministic-fallback';
+      changePreviews: string[];
+    }
+  ) => {
+    const beforeResult = result;
+    const afterResult = scheduler.optimizeSchedule(nextScenario);
+    explicitRecalcRef.current = true;
+    setScenario(nextScenario);
+    setAppliedCopilotSummary({
+      summary: appliedInfo.summary,
+      source: appliedInfo.source,
+      changePreviews: appliedInfo.changePreviews,
+      before: beforeResult,
+      after: afterResult,
+      isSampleData: nextScenario.isSampleData,
+    });
+    showToast(
+      'Applied copilot edits and recalculated deterministically. Acceptance remains manual.',
+      afterResult.feasible ? 'emerald' : 'amber'
+    );
+    return afterResult;
+  };
+
+  const handleFocusCopilot = (suggestedPrompt?: string) => {
+    if (suggestedPrompt) {
+      setCopilotPrompt(suggestedPrompt);
+    }
+    const el = copilotInputRef.current;
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      window.setTimeout(() => el.focus(), 200);
+    } else {
+      document
+        .getElementById('scenario-copilot-panel')
+        ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  };
+
   const isPresetKnown = data.SAMPLE_SCENARIOS.some((s) => s.id === scenario.id);
 
   return (
     <div className="min-h-screen overflow-x-clip bg-slate-100/80 text-slate-900">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-md focus:bg-slate-900 focus:px-3 focus:py-2 focus:text-xs focus:font-semibold focus:text-white"
+      >
+        Skip to scheduler workspace
+      </a>
       {/* Top Industrial Operations Bar */}
-      <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-xs">
+      <header className="z-30 border-b border-slate-200 bg-white/95 backdrop-blur-xs md:sticky md:top-0">
         <div className="mx-auto flex max-w-[1440px] flex-col gap-3 px-4 py-3 sm:px-6 xl:flex-row xl:items-center xl:justify-between">
           {/* Brand & Status Badges */}
           <div className="flex flex-wrap items-center gap-3">
@@ -466,7 +525,20 @@ export function EnergyShiftWorkspace({
       </header>
 
       {/* Main Content */}
-      <main className="mx-auto max-w-[1440px] space-y-5 px-4 py-5 sm:px-6">
+      <main
+        id="main-content"
+        tabIndex={-1}
+        className="mx-auto max-w-[1440px] space-y-5 px-4 py-5 sm:px-6"
+      >
+        {/* Guided Judge Walkthrough */}
+        <GuidedDemoBar
+          currentScenarioId={scenario.id}
+          onSelectDefaultScenario={() => handleSelectPreset('sample-press-shift')}
+          onFocusCopilot={handleFocusCopilot}
+          onSelectInfeasibleScenario={() =>
+            handleSelectPreset('sample-infeasible-conflict')
+          }
+        />
         {/* Toast Confirmation */}
         {toast && (
           <div
@@ -582,6 +654,18 @@ export function EnergyShiftWorkspace({
             />
           )
         )}
+
+        {/* 3b. Safe AI Scenario Copilot (What-If Assistant) */}
+        <ScenarioCopilot
+          scenario={scenario}
+          scheduler={scheduler}
+          promptValue={copilotPrompt}
+          onPromptChange={setCopilotPrompt}
+          onApplyProposedScenario={handleApplyCopilotProposal}
+          appliedSummary={appliedCopilotSummary}
+          onDismissAppliedSummary={() => setAppliedCopilotSummary(null)}
+          promptInputRef={copilotInputRef}
+        />
 
         {/* 4. Interactive Jobs Queue Editor */}
         <JobsEditor

@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
-import { Calendar, Plus, Sliders, Trash2, Wrench } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Calendar, ChevronDown, ChevronUp, Plus, Sliders, Trash2, Wrench } from 'lucide-react';
 import type { SchedulerModuleContract } from '@/lib/contracts';
 import type {
   DowntimeWindow,
@@ -36,8 +36,16 @@ export function TariffAndMachineEditor({
   onUpdateTariffs,
 }: TariffAndMachineEditorProps) {
   const [activeTab, setActiveTab] = useState<'tariffs' | 'windows'>('tariffs');
+  const [showHourlyGrid, setShowHourlyGrid] = useState(true);
+  const [slotBand, setSlotBand] = useState<'all' | 'band1' | 'band2' | 'band3'>('all');
   const horizon = Math.max(1, machine.horizonSlots);
   const currency = machine.currencySymbol || '$';
+
+  useEffect(() => {
+    if (typeof window !== 'undefined' && window.innerWidth < 640) {
+      setShowHourlyGrid(false);
+    }
+  }, []);
 
   // Bulk Tariff Range Updater State
   const [bulkFrom, setBulkFrom] = useState(17);
@@ -78,6 +86,20 @@ export function TariffAndMachineEditor({
     () => scheduler.getAvailableSlotMask(machine),
     [scheduler, machine]
   );
+
+  const visibleTariffs = useMemo(() => {
+    if (slotBand === 'all' || horizon <= 8) return orderedTariffs;
+    const bandSize = Math.ceil(horizon / 3);
+    if (slotBand === 'band1') {
+      return orderedTariffs.filter((t) => t.slot < bandSize);
+    }
+    if (slotBand === 'band2') {
+      return orderedTariffs.filter(
+        (t) => t.slot >= bandSize && t.slot < bandSize * 2
+      );
+    }
+    return orderedTariffs.filter((t) => t.slot >= bandSize * 2);
+  }, [orderedTariffs, slotBand, horizon]);
 
   const handleBulkApply = (e: React.FormEvent) => {
     e.preventDefault();
@@ -377,19 +399,73 @@ export function TariffAndMachineEditor({
             </div>
           </form>
 
-          {/* Compact 24-slot Inline Numeric Grid */}
+          {/* Compact Horizon Slot Inline Numeric Grid (band-filtered and collapsible on narrow screens) */}
           <div>
-            <div className="mb-2 flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-700">
-                Hourly Slot Rates (Inline Edit)
-              </span>
-              <span className="text-[11px] text-slate-500">
-                Changes recalculate baseline and optimal schedules immediately.
-              </span>
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <span className="text-xs font-semibold text-slate-800">
+                  Hourly Slot Rates (Inline Edit)
+                </span>
+                <span className="ml-2 hidden text-[11px] text-slate-600 sm:inline">
+                  Changes recalculate baseline and optimal schedules immediately.
+                </span>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowHourlyGrid((prev) => !prev)}
+                aria-expanded={showHourlyGrid}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-800 hover:bg-slate-50"
+              >
+                {showHourlyGrid ? (
+                  <>
+                    Hide {horizon} Slot Inputs{' '}
+                    <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                  </>
+                ) : (
+                  <>
+                    Show {horizon} Slot Inputs{' '}
+                    <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                  </>
+                )}
+              </button>
             </div>
 
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 xl:grid-cols-12">
-              {orderedTariffs.map((t) => {
+            {showHourlyGrid && (
+              <>
+                {horizon > 8 && (
+                  <div
+                    role="group"
+                    aria-label="Filter hourly tariff slots by time window"
+                    className="mb-2.5 flex flex-wrap gap-1.5"
+                  >
+                    {(
+                      [
+                        ['all', `All Slots (${horizon})`],
+                        ['band1', `Early (${scheduler.formatSlotTime(0, machine)}–${scheduler.formatSlotTime(Math.ceil(horizon / 3), machine)})`],
+                        ['band2', `Mid (${scheduler.formatSlotTime(Math.ceil(horizon / 3), machine)}–${scheduler.formatSlotTime(Math.min(horizon, Math.ceil(horizon / 3) * 2), machine)})`],
+                        ['band3', `Late (${scheduler.formatSlotTime(Math.min(horizon, Math.ceil(horizon / 3) * 2), machine)}–${scheduler.formatSlotTime(horizon, machine)})`],
+                      ] as const
+                    ).map(([bandKey, label]) => (
+                      <button
+                        key={bandKey}
+                        type="button"
+                        onClick={() => setSlotBand(bandKey)}
+                        aria-pressed={slotBand === bandKey}
+                        className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold transition ${
+                          slotBand === bandKey
+                            ? 'border-sky-600 bg-sky-50 text-sky-950'
+                            : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 xl:grid-cols-12">
+                  {visibleTariffs.map((t) => {
                 const styles = getTierStyles(t.tier);
                 return (
                   <div
@@ -400,11 +476,11 @@ export function TariffAndMachineEditor({
                       <span className={styles.cellText}>
                         {scheduler.formatSlotTime(t.slot, machine)}
                       </span>
-                      <span className="text-slate-500">#{t.slot}</span>
+                      <span className="text-slate-600">#{t.slot}</span>
                     </div>
 
                     <div className="mt-1.5 flex items-center gap-0.5">
-                      <span className="text-[11px] font-medium text-slate-500">
+                      <span className="text-[11px] font-medium text-slate-600">
                         {currency}
                       </span>
                       <input
@@ -448,7 +524,9 @@ export function TariffAndMachineEditor({
                   </div>
                 );
               })}
-            </div>
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}
@@ -539,8 +617,8 @@ export function TariffAndMachineEditor({
                           : 'border-slate-200 bg-slate-50/50'
                       }`}
                     >
-                      <div className="grid grid-cols-12 items-center gap-2">
-                        <div className="col-span-5">
+                      <div className="grid grid-cols-2 items-center gap-2 sm:grid-cols-12">
+                        <div className="col-span-2 sm:col-span-5">
                           <input
                             id={`ww-${win.id}-label`}
                             name={`ww-${win.id}-label`}
@@ -555,7 +633,7 @@ export function TariffAndMachineEditor({
                             className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900"
                           />
                         </div>
-                        <div className="col-span-3">
+                        <div className="col-span-1 sm:col-span-3">
                           <input
                             id={`ww-${win.id}-start`}
                             name={`ww-${win.id}-start`}
@@ -575,7 +653,7 @@ export function TariffAndMachineEditor({
                             className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs tabular-nums"
                           />
                         </div>
-                        <div className="col-span-3">
+                        <div className="col-span-1 sm:col-span-3">
                           <input
                             id={`ww-${win.id}-end`}
                             name={`ww-${win.id}-end`}
@@ -595,7 +673,7 @@ export function TariffAndMachineEditor({
                             className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs tabular-nums"
                           />
                         </div>
-                        <div className="col-span-1 text-right">
+                        <div className="col-span-2 text-right sm:col-span-1">
                           <button
                             type="button"
                             onClick={() => handleDeleteWorkingWindow(win.id)}
@@ -625,9 +703,9 @@ export function TariffAndMachineEditor({
               {/* Add Working Window */}
               <form
                 onSubmit={handleAddWorkingWindow}
-                className="mt-3 grid grid-cols-12 items-end gap-2 border-t border-slate-200 pt-3"
+                className="mt-3 grid grid-cols-2 items-end gap-2 border-t border-slate-200 pt-3 sm:grid-cols-12"
               >
-                <div className="col-span-5">
+                <div className="col-span-2 sm:col-span-5">
                   <label htmlFor="new-ww-label" className="block text-[10px] font-medium text-slate-600">
                     Label
                   </label>
@@ -640,7 +718,7 @@ export function TariffAndMachineEditor({
                     className="mt-0.5 w-full rounded border border-slate-300 px-2 py-1 text-xs"
                   />
                 </div>
-                <div className="col-span-2">
+                <div className="col-span-1 sm:col-span-2">
                   <label htmlFor="new-ww-start" className="block text-[10px] font-medium text-slate-600">
                     Start
                   </label>
@@ -657,7 +735,7 @@ export function TariffAndMachineEditor({
                     className="mt-0.5 w-full rounded border border-slate-300 px-2 py-1 text-xs tabular-nums"
                   />
                 </div>
-                <div className="col-span-2">
+                <div className="col-span-1 sm:col-span-2">
                   <label htmlFor="new-ww-end" className="block text-[10px] font-medium text-slate-600">
                     End
                   </label>
@@ -674,7 +752,7 @@ export function TariffAndMachineEditor({
                     className="mt-0.5 w-full rounded border border-slate-300 px-2 py-1 text-xs tabular-nums"
                   />
                 </div>
-                <div className="col-span-3">
+                <div className="col-span-2 sm:col-span-3">
                   <button
                     type="submit"
                     disabled={
@@ -718,8 +796,8 @@ export function TariffAndMachineEditor({
                           : 'border-rose-200 bg-rose-50/30'
                       }`}
                     >
-                      <div className="grid grid-cols-12 items-center gap-2">
-                        <div className="col-span-5">
+                      <div className="grid grid-cols-2 items-center gap-2 sm:grid-cols-12">
+                        <div className="col-span-2 sm:col-span-5">
                           <input
                             id={`dt-${dt.id}-reason`}
                             name={`dt-${dt.id}-reason`}
@@ -734,7 +812,7 @@ export function TariffAndMachineEditor({
                             className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900"
                           />
                         </div>
-                        <div className="col-span-3">
+                        <div className="col-span-1 sm:col-span-3">
                           <input
                             id={`dt-${dt.id}-start`}
                             name={`dt-${dt.id}-start`}
@@ -754,7 +832,7 @@ export function TariffAndMachineEditor({
                             className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs tabular-nums"
                           />
                         </div>
-                        <div className="col-span-3">
+                        <div className="col-span-1 sm:col-span-3">
                           <input
                             id={`dt-${dt.id}-end`}
                             name={`dt-${dt.id}-end`}
@@ -774,7 +852,7 @@ export function TariffAndMachineEditor({
                             className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs tabular-nums"
                           />
                         </div>
-                        <div className="col-span-1 text-right">
+                        <div className="col-span-2 text-right sm:col-span-1">
                           <button
                             type="button"
                             onClick={() => handleDeleteDowntime(dt.id)}
@@ -808,9 +886,9 @@ export function TariffAndMachineEditor({
               {/* Add Downtime Block */}
               <form
                 onSubmit={handleAddDowntime}
-                className="mt-3 grid grid-cols-12 items-end gap-2 border-t border-slate-200 pt-3"
+                className="mt-3 grid grid-cols-2 items-end gap-2 border-t border-slate-200 pt-3 sm:grid-cols-12"
               >
-                <div className="col-span-5">
+                <div className="col-span-2 sm:col-span-5">
                   <label htmlFor="new-dt-reason" className="block text-[10px] font-medium text-slate-600">
                     Reason
                   </label>
@@ -823,7 +901,7 @@ export function TariffAndMachineEditor({
                     className="mt-0.5 w-full rounded border border-slate-300 px-2 py-1 text-xs"
                   />
                 </div>
-                <div className="col-span-2">
+                <div className="col-span-1 sm:col-span-2">
                   <label htmlFor="new-dt-start" className="block text-[10px] font-medium text-slate-600">
                     Start
                   </label>
@@ -840,7 +918,7 @@ export function TariffAndMachineEditor({
                     className="mt-0.5 w-full rounded border border-slate-300 px-2 py-1 text-xs tabular-nums"
                   />
                 </div>
-                <div className="col-span-2">
+                <div className="col-span-1 sm:col-span-2">
                   <label htmlFor="new-dt-end" className="block text-[10px] font-medium text-slate-600">
                     End
                   </label>
@@ -857,7 +935,7 @@ export function TariffAndMachineEditor({
                     className="mt-0.5 w-full rounded border border-slate-300 px-2 py-1 text-xs tabular-nums"
                   />
                 </div>
-                <div className="col-span-3">
+                <div className="col-span-2 sm:col-span-3">
                   <button
                     type="submit"
                     disabled={

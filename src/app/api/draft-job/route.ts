@@ -1,6 +1,14 @@
-import { GoogleGenAI } from '@google/genai';
 import { NextResponse } from 'next/server';
 import { parseDraftJobDeterministic, sanitizeJobDraft } from '@/lib/draftParser';
+import {
+  GEMINI_MODEL_NAME,
+  GEMINI_TIMEOUT_MS,
+  createGeminiClient,
+  formatSafeGeminiErrorReason,
+  getConfiguredGeminiApiKey,
+  readBoundedJsonBody,
+} from '@/lib/geminiServer';
+import { checkRateLimit, getClientIdentifier } from '@/lib/rateLimit';
 import type { DraftJobResponse, JobInput } from '@/types/energyshift';
 
 interface DraftJobRequestBody {
@@ -22,22 +30,44 @@ interface GeminiJobSchemaOutput {
   reasoning?: string;
 }
 
-export async function POST(request: Request): Promise<NextResponse<DraftJobResponse>> {
-  let body: DraftJobRequestBody;
-  try {
-    body = (await request.json()) as DraftJobRequestBody;
-  } catch {
+export async function POST(
+  request: Request
+): Promise<NextResponse<DraftJobResponse>> {
+  const clientIp = getClientIdentifier(request);
+  const rate = checkRateLimit('draft-job', clientIp, {
+    limit: 25,
+    windowMs: 60_000,
+  });
+  if (!rate.allowed) {
     return NextResponse.json(
       {
         ok: false,
         source: 'deterministic-fallback',
-        error: 'Invalid JSON request body.',
+        error: `Too many draft requests from this client. Please retry in ${rate.retryAfterSeconds}s.`,
       },
-      { status: 400 }
+      {
+        status: 429,
+        headers: {
+          'Retry-After': String(rate.retryAfterSeconds),
+        },
+      }
     );
   }
 
-  const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+  const bodyRead = await readBoundedJsonBody<DraftJobRequestBody>(request, 16_000);
+  if (!bodyRead.ok) {
+    return NextResponse.json(
+      {
+        ok: false,
+        source: 'deterministic-fallback',
+        error: bodyRead.error,
+      },
+      { status: bodyRead.status }
+    );
+  }
+
+  const prompt =
+    typeof bodyRead.data.prompt === 'string' ? bodyRead.data.prompt.trim() : '';
   if (!prompt || prompt.length > 1000) {
     return NextResponse.json(
       {
@@ -50,10 +80,10 @@ export async function POST(request: Request): Promise<NextResponse<DraftJobRespo
   }
 
   const horizonRaw =
-    typeof body.horizonSlots === 'number' ? body.horizonSlots : 24;
+    typeof bodyRead.data.horizonSlots === 'number' ? bodyRead.data.horizonSlots : 24;
   const horizonSlots = Math.max(1, Math.min(168, Math.round(horizonRaw || 24)));
 
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  const apiKey = getConfiguredGeminiApiKey();
   if (!apiKey) {
     const fallback = parseDraftJobDeterministic(prompt, horizonSlots);
     return NextResponse.json({
@@ -69,10 +99,10 @@ export async function POST(request: Request): Promise<NextResponse<DraftJobRespo
   }
 
   try {
-    const client = new GoogleGenAI({ apiKey });
+    const client = createGeminiClient(apiKey);
     const interaction = await client.interactions.create(
       {
-        model: 'gemini-4-hydrogen',
+        model: GEMINI_MODEL_NAME,
         store: false,
         system_instruction: [
           'You convert a production supervisor job note into a structured EnergyShift single-machine job draft.',
@@ -113,7 +143,7 @@ export async function POST(request: Request): Promise<NextResponse<DraftJobRespo
           },
         },
       },
-      { timeout_ms: 25000, maxRetries: 0 }
+      { timeout_ms: GEMINI_TIMEOUT_MS, maxRetries: 0 }
     );
 
     const outputText = interaction.output_text;
@@ -148,15 +178,14 @@ export async function POST(request: Request): Promise<NextResponse<DraftJobRespo
     });
   } catch (err) {
     const fallback = parseDraftJobDeterministic(prompt, horizonSlots);
-    const reason =
-      err instanceof Error ? err.message : 'Gemini request unavailable';
+    const safeReason = formatSafeGeminiErrorReason(err);
     return NextResponse.json({
       ok: true,
       source: 'deterministic-fallback',
       draft: fallback.draft,
       reasoning: fallback.reasoning,
       warnings: [
-        `Gemini API fallback triggered (${reason}); parsed deterministically instead.`,
+        `Gemini API fallback triggered (${safeReason.message}); parsed deterministically instead.`,
         ...fallback.warnings,
       ],
     });

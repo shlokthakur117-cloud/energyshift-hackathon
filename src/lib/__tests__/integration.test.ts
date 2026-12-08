@@ -169,6 +169,51 @@ describe('EnergyShift End-to-End Integration', () => {
     expect(heatTreatRecalc).not.toBe(heatTreatInitial);
   });
 
+  it('supports main judge demo flow (default -> infeasible diagnostics -> return to default) and job edits recomputing schedule', () => {
+    // 1. Default scenario starts feasible & proven optimal
+    const defaultScenario = getDefaultScenario();
+    const defaultResult = optimizeSchedule(defaultScenario);
+    expect(defaultResult.feasible).toBe(true);
+    expect(defaultResult.optimalityStatus).toBe('proven_optimal');
+
+    // 2. Switch to infeasible conflict demo and confirm diagnostics identify affected jobs
+    const infeasibleScenario = cloneScenario(
+      SAMPLE_SCENARIOS.find((s) => s.id === 'sample-infeasible-conflict')!
+    );
+    const infeasibleResult = optimizeSchedule(infeasibleScenario);
+    expect(infeasibleResult.feasible).toBe(false);
+    expect(infeasibleResult.optimalityStatus).toBe('infeasible');
+    expect(infeasibleResult.proposed).toBeNull();
+    expect(
+      infeasibleResult.infeasibility?.details.some((d) =>
+        d.affectedJobIds.includes('JOB-303') || d.affectedJobIds.includes('JOB-304')
+      )
+    ).toBe(true);
+
+    // 3. Return to default scenario preserves exact original baseline/proposed metrics
+    const returnedDefault = getDefaultScenario();
+    const returnedResult = optimizeSchedule(returnedDefault);
+    expect(returnedResult.feasible).toBe(true);
+    expect(returnedResult.optimalityStatus).toBe('proven_optimal');
+    expect(returnedResult.proposed!.metrics.totalCost).toBeCloseTo(
+      defaultResult.proposed!.metrics.totalCost,
+      4
+    );
+
+    // 4. Editing a job input changes recomputed placement/cost while keeping locked JOB-101 pinned
+    const jobEdited = cloneScenario(defaultScenario);
+    const job103 = jobEdited.jobs.find((j) => j.id === 'JOB-103')!;
+    job103.energyPerSlot = 120;
+    const editedResult = optimizeSchedule(jobEdited);
+    expect(editedResult.feasible).toBe(true);
+    expect(editedResult.proposed!.metrics.totalCost).toBeGreaterThan(
+      defaultResult.proposed!.metrics.totalCost
+    );
+    expect(
+      editedResult.proposed!.placements.find((p) => p.jobId === 'JOB-101')?.startSlot
+    ).toBe(5);
+  });
+
   it('uses deterministic fallback cleanly in /api/draft-job when GEMINI_API_KEY is absent', async () => {
     const previousKey = process.env.GEMINI_API_KEY;
     delete process.env.GEMINI_API_KEY;
