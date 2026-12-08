@@ -338,6 +338,7 @@ export function EnergyShiftWorkspace({
     appliedInfo: {
       summary: string;
       source: 'gemini' | 'deterministic-fallback';
+      modelUsed?: string;
       changePreviews: string[];
     }
   ) => {
@@ -348,6 +349,7 @@ export function EnergyShiftWorkspace({
     setAppliedCopilotSummary({
       summary: appliedInfo.summary,
       source: appliedInfo.source,
+      modelUsed: appliedInfo.modelUsed,
       changePreviews: appliedInfo.changePreviews,
       before: beforeResult,
       after: afterResult,

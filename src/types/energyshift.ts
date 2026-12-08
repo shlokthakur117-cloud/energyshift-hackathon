@@ -218,6 +218,7 @@ export interface CsvParseResult<T> {
 export interface DraftJobResponse {
   ok: boolean;
   source: 'gemini' | 'deterministic-fallback';
+  modelUsed?: string;
   draft?: JobInput;
   reasoning?: string;
   warnings?: string[];
@@ -278,6 +279,7 @@ export interface CopilotProposal {
 export interface CopilotResponse {
   ok: boolean;
   source: 'gemini' | 'deterministic-fallback';
+  modelUsed?: string;
   unsupported?: boolean;
   proposal?: CopilotProposal;
   warnings?: string[];

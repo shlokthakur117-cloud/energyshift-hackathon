@@ -27,6 +27,7 @@ import { formatCurrency, formatKwh, getOptimalityMeta, normalizeZero } from './u
 export interface CopilotAppliedSummary {
   summary: string;
   source: 'gemini' | 'deterministic-fallback';
+  modelUsed?: string;
   changePreviews: string[];
   before: OptimizationResult;
   after: OptimizationResult;
@@ -43,12 +44,23 @@ export interface ScenarioCopilotProps {
     appliedInfo: {
       summary: string;
       source: 'gemini' | 'deterministic-fallback';
+      modelUsed?: string;
       changePreviews: string[];
     }
   ) => OptimizationResult;
   appliedSummary: CopilotAppliedSummary | null;
   onDismissAppliedSummary: () => void;
   promptInputRef?: React.RefObject<HTMLTextAreaElement | null>;
+}
+
+function formatCopilotSourceLabel(
+  source: 'gemini' | 'deterministic-fallback',
+  modelUsed?: string
+): string {
+  if (source !== 'gemini') return 'Deterministic Fallback';
+  if (modelUsed === 'gemini-3.5-flash-lite') return 'Gemini 3.5 Flash-Lite';
+  if (modelUsed === 'gemini-4-hydrogen') return 'Gemini 4 Hydrogen';
+  return modelUsed ? `Gemini (${modelUsed})` : 'Gemini';
 }
 
 const DEFAULT_EXAMPLES = [
@@ -108,6 +120,7 @@ export function ScenarioCopilot({
   const [loading, setLoading] = useState(false);
   const [pendingResponse, setPendingResponse] = useState<{
     source: 'gemini' | 'deterministic-fallback';
+    modelUsed?: string;
     proposal: CopilotProposal;
   } | null>(null);
   const [rejectionMessage, setRejectionMessage] = useState<{
@@ -169,6 +182,7 @@ export function ScenarioCopilot({
 
       setPendingResponse({
         source: payload.source,
+        modelUsed: payload.modelUsed,
         proposal: payload.proposal,
       });
     } catch {
@@ -185,6 +199,7 @@ export function ScenarioCopilot({
     onApplyProposedScenario(simulation.previewScenario, {
       summary: pendingResponse.proposal.summary,
       source: pendingResponse.source,
+      modelUsed: pendingResponse.modelUsed,
       changePreviews: simulation.changePreviews,
     });
     setPendingResponse(null);
@@ -360,9 +375,10 @@ export function ScenarioCopilot({
                   }`}
                 >
                   <Cpu className="h-3 w-3" aria-hidden="true" />
-                  {pendingResponse.source === 'gemini'
-                    ? 'Gemini 4 Hydrogen'
-                    : 'Deterministic Fallback'}
+                  {formatCopilotSourceLabel(
+                    pendingResponse.source,
+                    pendingResponse.modelUsed
+                  )}
                 </span>
               </div>
 
@@ -512,9 +528,10 @@ export function ScenarioCopilot({
                       Applied &amp; Recalculated
                     </span>
                     <span className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[10px] font-semibold uppercase text-slate-800">
-                      {appliedSummary.source === 'gemini'
-                        ? 'Gemini 4 Hydrogen'
-                        : 'Deterministic Fallback'}
+                      {formatCopilotSourceLabel(
+                        appliedSummary.source,
+                        appliedSummary.modelUsed
+                      )}
                     </span>
                     {appliedSummary.isSampleData && (
                       <span className="rounded bg-amber-100 px-2 py-0.5 text-[10px] font-bold uppercase text-amber-900">

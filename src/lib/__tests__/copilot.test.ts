@@ -391,4 +391,145 @@ describe('Scenario Copilot Patching & API Route', () => {
       }
     }
   });
+
+  it('retries transient 503 once onto gemini-3.5-flash-lite, does not retry 401/400, and enforces payload/Content-Type bounds', async () => {
+    const scenario = getDefaultScenario();
+    const prevKey = process.env.GEMINI_API_KEY;
+
+    try {
+      process.env.GEMINI_API_KEY = 'fake-test-key-never-logged';
+
+      // A. Primary 503 high demand -> single bounded retry onto gemini-3.5-flash-lite succeeds
+      mockInteractionsCreate.mockReset();
+      const err503 = Object.assign(
+        new Error('503 gemini-4-hydrogen is currently experiencing high demand'),
+        { status: 503 }
+      );
+      mockInteractionsCreate
+        .mockRejectedValueOnce(err503)
+        .mockResolvedValueOnce({
+          output_text: JSON.stringify({
+            status: 'proposal',
+            summary: 'Set tariff 16:00 - 20:00 to $0.50/kWh',
+            explanation: 'Completed via secondary Gemini model.',
+            operations: [
+              {
+                type: 'update_tariff_range',
+                startSlot: 16,
+                endSlot: 20,
+                pricePerKwh: 0.5,
+                tier: 'peak',
+              },
+            ],
+            warnings: [],
+          }),
+        });
+
+      const retrySuccessReq = new Request('http://localhost/api/copilot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '10.0.1.1' },
+        body: JSON.stringify({
+          prompt: 'Set the tariff from 16:00 to 20:00 to $0.50 per kWh.',
+          scenario,
+        }),
+      });
+      const retrySuccessRes = await copilotPost(retrySuccessReq);
+      const retrySuccessJson = (await retrySuccessRes.json()) as CopilotResponse;
+      expect(mockInteractionsCreate).toHaveBeenCalledTimes(2);
+      expect(retrySuccessRes.headers.get('X-RateLimit-Policy')).toContain('in-memory');
+      expect(retrySuccessJson.ok).toBe(true);
+      expect(retrySuccessJson.source).toBe('gemini');
+      expect(retrySuccessJson.modelUsed).toBe('gemini-3.5-flash-lite');
+      expect(
+        retrySuccessJson.warnings?.some((w) => w.includes('gemini-3.5-flash-lite'))
+      ).toBe(true);
+
+      // B. Primary 503 AND single retry 503 -> capped at 2 calls, falls back deterministically
+      mockInteractionsCreate.mockReset();
+      mockInteractionsCreate
+        .mockRejectedValueOnce(err503)
+        .mockRejectedValueOnce(err503);
+
+      const double503Req = new Request('http://localhost/api/copilot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '10.0.1.2' },
+        body: JSON.stringify({
+          prompt: 'Set the tariff from 16:00 to 20:00 to $0.50 per kWh.',
+          scenario,
+        }),
+      });
+      const double503Res = await copilotPost(double503Req);
+      const double503Json = (await double503Res.json()) as CopilotResponse;
+      expect(mockInteractionsCreate).toHaveBeenCalledTimes(2);
+      expect(double503Json.ok).toBe(true);
+      expect(double503Json.source).toBe('deterministic-fallback');
+      expect(double503Json.warnings?.some((w) => /503/i.test(w))).toBe(true);
+
+      // C. Non-retryable 401/400 -> NEVER retries (called exactly once)
+      mockInteractionsCreate.mockReset();
+      const err401 = Object.assign(new Error('401 Unauthorized API key'), {
+        status: 401,
+      });
+      mockInteractionsCreate.mockRejectedValueOnce(err401);
+
+      const authErrReq = new Request('http://localhost/api/copilot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '10.0.1.3' },
+        body: JSON.stringify({
+          prompt: 'Set the tariff from 16:00 to 20:00 to $0.50 per kWh.',
+          scenario,
+        }),
+      });
+      const authErrRes = await copilotPost(authErrReq);
+      const authErrJson = (await authErrRes.json()) as CopilotResponse;
+      expect(mockInteractionsCreate).toHaveBeenCalledTimes(1);
+      expect(authErrJson.ok).toBe(true);
+      expect(authErrJson.source).toBe('deterministic-fallback');
+
+      // D. Security bounds: Content-Type 415, payload size >48KB 413, nested invalid scenario 400
+      const wrongTypeReq = new Request('http://localhost/api/copilot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/html', 'x-forwarded-for': '10.0.1.4' },
+        body: '{}',
+      });
+      expect((await copilotPost(wrongTypeReq)).status).toBe(415);
+
+      const hugeBodyReq = new Request('http://localhost/api/copilot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '10.0.1.5' },
+        body: JSON.stringify({
+          prompt: 'a'.repeat(55_000),
+          scenario,
+        }),
+      });
+      expect((await copilotPost(hugeBodyReq)).status).toBe(413);
+
+      const invalidNestedScenario = cloneScenario(scenario);
+      invalidNestedScenario.machine.workingWindows = [];
+      const badNestedReq = new Request('http://localhost/api/copilot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '10.0.1.6' },
+        body: JSON.stringify({
+          prompt: "Change JOB-103's due time to 23:00.",
+          scenario: invalidNestedScenario,
+        }),
+      });
+      expect((await copilotPost(badNestedReq)).status).toBe(400);
+
+      // E. Simulating/discarding keeps live scenario unmodified; applying recalculates
+      const simOnly = simulateCopilotProposal(
+        scenario,
+        retrySuccessJson.proposal!,
+        (s) => optimizeSchedule(s)
+      );
+      expect(scenario.tariffs[17].pricePerKwh).toBe(0.34);
+      expect(simOnly.previewScenario.tariffs[17].pricePerKwh).toBe(0.5);
+    } finally {
+      if (prevKey !== undefined) {
+        process.env.GEMINI_API_KEY = prevKey;
+      } else {
+        delete process.env.GEMINI_API_KEY;
+      }
+    }
+  });
 });

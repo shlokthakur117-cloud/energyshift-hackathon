@@ -261,7 +261,9 @@ export function DraftJobModal({
                   }`}
                 >
                   {apiResponse.source === 'gemini'
-                    ? 'Gemini 4 Hydrogen'
+                    ? apiResponse.modelUsed === 'gemini-3.5-flash-lite'
+                      ? 'Gemini 3.5 Flash-Lite'
+                      : apiResponse.modelUsed || 'Gemini 4 Hydrogen'
                     : 'Deterministic Fallback Parser'}
                 </span>
               </div>

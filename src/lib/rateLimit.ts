@@ -10,14 +10,14 @@ export interface RateLimitDecision {
   retryAfterSeconds: number;
 }
 
+const DEFAULT_LIMIT = 25;
+const DEFAULT_WINDOW_MS = 60_000;
+const MAX_BUCKETS = 2_000;
+
 interface BucketEntry {
   timestamps: number[];
   lastSeen: number;
 }
-
-const DEFAULT_LIMIT = 25;
-const DEFAULT_WINDOW_MS = 60_000;
-const MAX_BUCKETS = 2_000;
 
 const buckets = new Map<string, BucketEntry>();
 
@@ -25,10 +25,14 @@ export function getClientIdentifier(request: Request): string {
   const forwardedFor = request.headers.get('x-forwarded-for');
   if (forwardedFor) {
     const firstIp = forwardedFor.split(',')[0]?.trim();
-    if (firstIp) return firstIp.slice(0, 64);
+    if (firstIp) {
+      return firstIp.replace(/[^a-zA-Z0-9.:_-]/g, '').slice(0, 64) || 'local-client';
+    }
   }
   const realIp = request.headers.get('x-real-ip')?.trim();
-  if (realIp) return realIp.slice(0, 64);
+  if (realIp) {
+    return realIp.replace(/[^a-zA-Z0-9.:_-]/g, '').slice(0, 64) || 'local-client';
+  }
   return 'local-client';
 }
 
@@ -47,8 +51,13 @@ function pruneOldBuckets(now: number, windowMs: number): void {
 }
 
 /**
- * In-memory per-IP sliding window rate limiter suitable for single-instance or
- * low-volume hackathon API routes without external paid dependencies.
+ * Best-effort in-memory per-IP sliding-window rate limiter.
+ *
+ * Deployment limitation on Vercel serverless: because each cold start or warm
+ * serverless isolate maintains independent process memory, this limiter only
+ * bounds burst traffic hitting the same warm instance and is NOT durable or
+ * global across concurrent serverless instances. Use an external store (e.g.,
+ * Redis) or Vercel WAF rate limiting for strict cross-instance quotas.
  */
 export function checkRateLimit(
   namespace: string,
@@ -87,6 +96,17 @@ export function checkRateLimit(
     limit,
     remaining: Math.max(0, limit - recent.length),
     retryAfterSeconds: 0,
+  };
+}
+
+export function buildRateLimitHeaders(
+  decision: RateLimitDecision
+): Record<string, string> {
+  return {
+    'X-RateLimit-Limit': String(decision.limit),
+    'X-RateLimit-Remaining': String(decision.remaining),
+    'X-RateLimit-Policy': 'in-memory-per-isolate; not-global',
+    ...(decision.allowed ? {} : { 'Retry-After': String(decision.retryAfterSeconds) }),
   };
 }
 

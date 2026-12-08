@@ -1,14 +1,17 @@
 import { NextResponse } from 'next/server';
 import { parseDraftJobDeterministic, sanitizeJobDraft } from '@/lib/draftParser';
 import {
-  GEMINI_MODEL_NAME,
-  GEMINI_TIMEOUT_MS,
   createGeminiClient,
   formatSafeGeminiErrorReason,
   getConfiguredGeminiApiKey,
   readBoundedJsonBody,
+  runBoundedGeminiJsonInteraction,
 } from '@/lib/geminiServer';
-import { checkRateLimit, getClientIdentifier } from '@/lib/rateLimit';
+import {
+  buildRateLimitHeaders,
+  checkRateLimit,
+  getClientIdentifier,
+} from '@/lib/rateLimit';
 import type { DraftJobResponse, JobInput } from '@/types/energyshift';
 
 interface DraftJobRequestBody {
@@ -38,6 +41,7 @@ export async function POST(
     limit: 25,
     windowMs: 60_000,
   });
+  const rateHeaders = buildRateLimitHeaders(rate);
   if (!rate.allowed) {
     return NextResponse.json(
       {
@@ -47,9 +51,7 @@ export async function POST(
       },
       {
         status: 429,
-        headers: {
-          'Retry-After': String(rate.retryAfterSeconds),
-        },
+        headers: rateHeaders,
       }
     );
   }
@@ -62,7 +64,7 @@ export async function POST(
         source: 'deterministic-fallback',
         error: bodyRead.error,
       },
-      { status: bodyRead.status }
+      { status: bodyRead.status, headers: rateHeaders }
     );
   }
 
@@ -75,7 +77,7 @@ export async function POST(
         source: 'deterministic-fallback',
         error: 'Please enter a job description between 1 and 1000 characters.',
       },
-      { status: 400 }
+      { status: 400, headers: rateHeaders }
     );
   }
 
@@ -86,25 +88,26 @@ export async function POST(
   const apiKey = getConfiguredGeminiApiKey();
   if (!apiKey) {
     const fallback = parseDraftJobDeterministic(prompt, horizonSlots);
-    return NextResponse.json({
-      ok: true,
-      source: 'deterministic-fallback',
-      draft: fallback.draft,
-      reasoning: fallback.reasoning,
-      warnings: [
-        'GEMINI_API_KEY is not configured; used deterministic fallback parser.',
-        ...fallback.warnings,
-      ],
-    });
+    return NextResponse.json(
+      {
+        ok: true,
+        source: 'deterministic-fallback',
+        draft: fallback.draft,
+        reasoning: fallback.reasoning,
+        warnings: [
+          'GEMINI_API_KEY is not configured; used deterministic fallback parser.',
+          ...fallback.warnings,
+        ],
+      },
+      { headers: rateHeaders }
+    );
   }
 
   try {
     const client = createGeminiClient(apiKey);
-    const interaction = await client.interactions.create(
-      {
-        model: GEMINI_MODEL_NAME,
-        store: false,
-        system_instruction: [
+    const { outputText, modelUsed, retriedTransient } =
+      await runBoundedGeminiJsonInteraction(client, {
+        systemInstruction: [
           'You convert a production supervisor job note into a structured EnergyShift single-machine job draft.',
           `The planning horizon has ${horizonSlots} discrete 1-hour slots indexed 0 to ${horizonSlots - 1}.`,
           'Clock times like "10:00" map to integer slot 10; "due by 22:00" means dueTime = 22 (exclusive completion boundary).',
@@ -112,44 +115,33 @@ export async function POST(
           'Return strictly JSON matching the provided schema.',
         ].join(' '),
         input: prompt,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'object',
-            properties: {
-              id: { type: 'string' },
-              name: { type: 'string' },
-              duration: { type: 'integer' },
-              energyPerSlot: { type: 'number' },
-              earliestStart: { type: 'integer' },
-              dueTime: { type: 'integer' },
-              locked: { type: 'boolean' },
-              started: { type: 'boolean' },
-              fixedStartSlot: { type: ['integer', 'null'] },
-              notes: { type: 'string' },
-              reasoning: { type: 'string' },
-            },
-            required: [
-              'id',
-              'name',
-              'duration',
-              'energyPerSlot',
-              'earliestStart',
-              'dueTime',
-              'reasoning',
-            ],
-            additionalProperties: false,
+        schema: {
+          type: 'object',
+          properties: {
+            id: { type: 'string' },
+            name: { type: 'string' },
+            duration: { type: 'integer' },
+            energyPerSlot: { type: 'number' },
+            earliestStart: { type: 'integer' },
+            dueTime: { type: 'integer' },
+            locked: { type: 'boolean' },
+            started: { type: 'boolean' },
+            fixedStartSlot: { type: ['integer', 'null'] },
+            notes: { type: 'string' },
+            reasoning: { type: 'string' },
           },
+          required: [
+            'id',
+            'name',
+            'duration',
+            'energyPerSlot',
+            'earliestStart',
+            'dueTime',
+            'reasoning',
+          ],
+          additionalProperties: false,
         },
-      },
-      { timeout_ms: GEMINI_TIMEOUT_MS, maxRetries: 0 }
-    );
-
-    const outputText = interaction.output_text;
-    if (!outputText) {
-      throw new Error('Empty model response');
-    }
+      });
 
     const parsed = JSON.parse(outputText) as GeminiJobSchemaOutput;
     const rawDraft: Partial<JobInput> = {
@@ -166,28 +158,42 @@ export async function POST(
     };
 
     const sanitized = sanitizeJobDraft(rawDraft, horizonSlots);
-    return NextResponse.json({
-      ok: true,
-      source: 'gemini',
-      draft: sanitized.draft,
-      reasoning:
-        typeof parsed.reasoning === 'string' && parsed.reasoning.trim().length > 0
-          ? parsed.reasoning.trim()
-          : 'Draft extracted by Gemini 4 Hydrogen. Confirm fields before adding.',
-      warnings: sanitized.warnings,
-    });
+    const warnings = retriedTransient
+      ? [
+          `Primary model hit a transient capacity error; completed via single bounded retry on ${modelUsed}.`,
+          ...sanitized.warnings,
+        ]
+      : sanitized.warnings;
+
+    return NextResponse.json(
+      {
+        ok: true,
+        source: 'gemini',
+        modelUsed,
+        draft: sanitized.draft,
+        reasoning:
+          typeof parsed.reasoning === 'string' && parsed.reasoning.trim().length > 0
+            ? parsed.reasoning.trim()
+            : `Draft extracted by ${modelUsed}. Confirm fields before adding.`,
+        warnings,
+      },
+      { headers: rateHeaders }
+    );
   } catch (err) {
     const fallback = parseDraftJobDeterministic(prompt, horizonSlots);
     const safeReason = formatSafeGeminiErrorReason(err);
-    return NextResponse.json({
-      ok: true,
-      source: 'deterministic-fallback',
-      draft: fallback.draft,
-      reasoning: fallback.reasoning,
-      warnings: [
-        `Gemini API fallback triggered (${safeReason.message}); parsed deterministically instead.`,
-        ...fallback.warnings,
-      ],
-    });
+    return NextResponse.json(
+      {
+        ok: true,
+        source: 'deterministic-fallback',
+        draft: fallback.draft,
+        reasoning: fallback.reasoning,
+        warnings: [
+          `Gemini API fallback triggered (${safeReason.message}); parsed deterministically instead.`,
+          ...fallback.warnings,
+        ],
+      },
+      { headers: rateHeaders }
+    );
   }
 }

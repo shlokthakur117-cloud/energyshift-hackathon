@@ -7,14 +7,17 @@ import {
   parseScenarioPatchDeterministic,
 } from '@/lib/copilot';
 import {
-  GEMINI_MODEL_NAME,
-  GEMINI_TIMEOUT_MS,
   createGeminiClient,
   formatSafeGeminiErrorReason,
   getConfiguredGeminiApiKey,
   readBoundedJsonBody,
+  runBoundedGeminiJsonInteraction,
 } from '@/lib/geminiServer';
-import { checkRateLimit, getClientIdentifier } from '@/lib/rateLimit';
+import {
+  buildRateLimitHeaders,
+  checkRateLimit,
+  getClientIdentifier,
+} from '@/lib/rateLimit';
 import { formatSlotRange } from '@/lib/scheduler';
 import type { CopilotResponse, ScenarioData } from '@/types/energyshift';
 
@@ -25,25 +28,73 @@ interface CopilotRequestBody {
 
 const MAX_JOBS_IN_CONTEXT = 100;
 const MAX_HORIZON_IN_CONTEXT = 168;
+const MAX_WINDOWS_IN_CONTEXT = 32;
 
 function isScenarioPayloadValid(candidate: unknown): candidate is ScenarioData {
   if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) {
     return false;
   }
   const s = candidate as Partial<ScenarioData>;
-  if (!s.machine || typeof s.machine !== 'object') return false;
+  if (!s.machine || typeof s.machine !== 'object' || Array.isArray(s.machine)) {
+    return false;
+  }
   if (
     !Number.isInteger(s.machine.horizonSlots) ||
     s.machine.horizonSlots < 1 ||
-    s.machine.horizonSlots > MAX_HORIZON_IN_CONTEXT
+    s.machine.horizonSlots > MAX_HORIZON_IN_CONTEXT ||
+    !Number.isFinite(s.machine.slotMinutes) ||
+    s.machine.slotMinutes <= 0 ||
+    !Number.isFinite(s.machine.startHourOfDay) ||
+    s.machine.startHourOfDay < 0
+  ) {
+    return false;
+  }
+  if (
+    !Array.isArray(s.machine.workingWindows) ||
+    s.machine.workingWindows.length === 0 ||
+    s.machine.workingWindows.length > MAX_WINDOWS_IN_CONTEXT ||
+    !Array.isArray(s.machine.downtimeWindows) ||
+    s.machine.downtimeWindows.length > MAX_WINDOWS_IN_CONTEXT
   ) {
     return false;
   }
   if (!Array.isArray(s.jobs) || s.jobs.length > MAX_JOBS_IN_CONTEXT) {
     return false;
   }
+  for (const job of s.jobs) {
+    if (!job || typeof job !== 'object' || Array.isArray(job)) return false;
+    if (
+      typeof job.id !== 'string' ||
+      job.id.trim().length === 0 ||
+      job.id.length > 48 ||
+      typeof job.name !== 'string' ||
+      job.name.length > 120 ||
+      typeof job.duration !== 'number' ||
+      !Number.isFinite(job.duration) ||
+      typeof job.energyPerSlot !== 'number' ||
+      !Number.isFinite(job.energyPerSlot) ||
+      typeof job.earliestStart !== 'number' ||
+      !Number.isFinite(job.earliestStart) ||
+      typeof job.dueTime !== 'number' ||
+      !Number.isFinite(job.dueTime)
+    ) {
+      return false;
+    }
+  }
   if (!Array.isArray(s.tariffs) || s.tariffs.length !== s.machine.horizonSlots) {
     return false;
+  }
+  for (const t of s.tariffs) {
+    if (!t || typeof t !== 'object' || Array.isArray(t)) return false;
+    if (
+      typeof t.slot !== 'number' ||
+      !Number.isInteger(t.slot) ||
+      typeof t.pricePerKwh !== 'number' ||
+      !Number.isFinite(t.pricePerKwh) ||
+      t.pricePerKwh < 0
+    ) {
+      return false;
+    }
   }
   return true;
 }
@@ -54,14 +105,14 @@ function serializeCompactScenarioContext(scenario: ScenarioData): string {
     slotMinutes: scenario.machine.slotMinutes,
     startHourOfDay: scenario.machine.startHourOfDay,
     horizonClockRange: formatSlotRange(0, scenario.machine.horizonSlots, scenario.machine),
-    currencySymbol: scenario.machine.currencySymbol,
+    currencySymbol: (scenario.machine.currencySymbol || '$').slice(0, 4),
     workingWindows: scenario.machine.workingWindows.map((w) => ({
-      label: w.label.slice(0, 60),
+      label: String(w.label ?? '').slice(0, 60),
       startSlot: w.startSlot,
       endSlot: w.endSlot,
     })),
     downtimeWindows: scenario.machine.downtimeWindows.map((d) => ({
-      reason: d.reason.slice(0, 60),
+      reason: String(d.reason ?? '').slice(0, 60),
       startSlot: d.startSlot,
       endSlot: d.endSlot,
     })),
@@ -161,6 +212,7 @@ export async function POST(
     limit: 25,
     windowMs: 60_000,
   });
+  const rateHeaders = buildRateLimitHeaders(rate);
   if (!rate.allowed) {
     return NextResponse.json(
       {
@@ -170,9 +222,7 @@ export async function POST(
       },
       {
         status: 429,
-        headers: {
-          'Retry-After': String(rate.retryAfterSeconds),
-        },
+        headers: rateHeaders,
       }
     );
   }
@@ -185,7 +235,7 @@ export async function POST(
         source: 'deterministic-fallback',
         error: bodyRead.error,
       },
-      { status: bodyRead.status }
+      { status: bodyRead.status, headers: rateHeaders }
     );
   }
 
@@ -198,7 +248,7 @@ export async function POST(
         source: 'deterministic-fallback',
         error: `Please enter a scenario request between 1 and ${COPILOT_MAX_PROMPT_LENGTH} characters.`,
       },
-      { status: 400 }
+      { status: 400, headers: rateHeaders }
     );
   }
 
@@ -209,7 +259,7 @@ export async function POST(
         source: 'deterministic-fallback',
         error: 'Request must include a valid current scenario snapshot.',
       },
-      { status: 400 }
+      { status: 400, headers: rateHeaders }
     );
   }
 
@@ -217,35 +267,41 @@ export async function POST(
 
   const unsupportedEarly = detectUnsupportedCopilotRequest(prompt);
   if (unsupportedEarly) {
-    return NextResponse.json({
-      ok: false,
-      source: 'deterministic-fallback',
-      unsupported: true,
-      error: unsupportedEarly,
-    });
+    return NextResponse.json(
+      {
+        ok: false,
+        source: 'deterministic-fallback',
+        unsupported: true,
+        error: unsupportedEarly,
+      },
+      { headers: rateHeaders }
+    );
   }
 
   const apiKey = getConfiguredGeminiApiKey();
   if (!apiKey) {
     const fallback = parseScenarioPatchDeterministic(prompt, scenario);
     if (!fallback.ok) {
-      return NextResponse.json(fallback);
+      return NextResponse.json(fallback, { headers: rateHeaders });
     }
-    return NextResponse.json({
-      ok: true,
-      source: 'deterministic-fallback',
-      proposal: {
-        ...fallback.proposal!,
+    return NextResponse.json(
+      {
+        ok: true,
+        source: 'deterministic-fallback',
+        proposal: {
+          ...fallback.proposal!,
+          warnings: [
+            'GEMINI_API_KEY is not configured; used deterministic copilot parser instead.',
+            ...(fallback.proposal?.warnings ?? []),
+          ],
+        },
         warnings: [
           'GEMINI_API_KEY is not configured; used deterministic copilot parser instead.',
-          ...(fallback.proposal?.warnings ?? []),
+          ...(fallback.warnings ?? []),
         ],
       },
-      warnings: [
-        'GEMINI_API_KEY is not configured; used deterministic copilot parser instead.',
-        ...(fallback.warnings ?? []),
-      ],
-    });
+      { headers: rateHeaders }
+    );
   }
 
   const pinnedJobsNote = scenario.jobs
@@ -255,11 +311,9 @@ export async function POST(
   try {
     const client = createGeminiClient(apiKey);
     const horizon = scenario.machine.horizonSlots;
-    const interaction = await client.interactions.create(
-      {
-        model: GEMINI_MODEL_NAME,
-        store: false,
-        system_instruction: [
+    const { outputText, modelUsed, retriedTransient } =
+      await runBoundedGeminiJsonInteraction(client, {
+        systemInstruction: [
           'You are the EnergyShift Scenario Copilot translating a production supervisor what-if request into a strictly validated structured patch for a single-machine continuous-block scheduler.',
           `The planning horizon has ${horizon} discrete slots indexed 0 to ${horizon - 1} (${formatSlotRange(0, horizon, scenario.machine)}).`,
           'Clock times map via startHourOfDay and slotMinutes (e.g. "16:00" to "20:00" means startSlot=16, endSlot=20; "due by 23:00" means dueTime=23 exclusive).',
@@ -273,19 +327,8 @@ export async function POST(
           `CURRENT_SCENARIO_JSON=${serializeCompactScenarioContext(scenario)}`,
           `SUPERVISOR_REQUEST=${prompt}`,
         ].join('\n'),
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: COPILOT_RESPONSE_SCHEMA,
-        },
-      },
-      { timeout_ms: GEMINI_TIMEOUT_MS, maxRetries: 0 }
-    );
-
-    const outputText = interaction.output_text;
-    if (!outputText) {
-      throw new Error('Empty model response');
-    }
+        schema: COPILOT_RESPONSE_SCHEMA,
+      });
 
     const validated = parseAndValidateModelCopilotJson(
       outputText,
@@ -293,41 +336,65 @@ export async function POST(
       prompt
     );
     if (!validated.ok) {
-      return NextResponse.json({
-        ok: false,
-        source: 'gemini',
-        unsupported: validated.unsupported,
-        error: validated.error,
-      });
+      return NextResponse.json(
+        {
+          ok: false,
+          source: 'gemini',
+          modelUsed,
+          unsupported: validated.unsupported,
+          error: validated.error,
+        },
+        { headers: rateHeaders }
+      );
     }
 
-    return NextResponse.json({
-      ok: true,
-      source: 'gemini',
-      proposal: validated.proposal,
-      warnings: validated.proposal.warnings,
-    });
+    const warnings = retriedTransient
+      ? [
+          `Primary model hit a transient capacity error; completed via single bounded retry on ${modelUsed}.`,
+          ...validated.proposal.warnings,
+        ]
+      : validated.proposal.warnings;
+
+    return NextResponse.json(
+      {
+        ok: true,
+        source: 'gemini',
+        modelUsed,
+        proposal: {
+          ...validated.proposal,
+          warnings,
+        },
+        warnings,
+      },
+      { headers: rateHeaders }
+    );
   } catch (err) {
     const reason = formatSafeGeminiErrorReason(err);
     const fallback = parseScenarioPatchDeterministic(prompt, scenario);
     if (!fallback.ok) {
-      return NextResponse.json({
-        ok: false,
-        source: 'deterministic-fallback',
-        unsupported: fallback.unsupported,
-        error: `${fallback.error} (Note: ${reason.message}; deterministic fallback was used.)`,
-      });
+      return NextResponse.json(
+        {
+          ok: false,
+          source: 'deterministic-fallback',
+          unsupported: fallback.unsupported,
+          error: `${fallback.error} (Note: ${reason.message}; deterministic fallback was used.)`,
+        },
+        { headers: rateHeaders }
+      );
     }
 
     const fallbackWarning = `${reason.message}; generated proposal with deterministic fallback instead.`;
-    return NextResponse.json({
-      ok: true,
-      source: 'deterministic-fallback',
-      proposal: {
-        ...fallback.proposal!,
-        warnings: [fallbackWarning, ...(fallback.proposal?.warnings ?? [])],
+    return NextResponse.json(
+      {
+        ok: true,
+        source: 'deterministic-fallback',
+        proposal: {
+          ...fallback.proposal!,
+          warnings: [fallbackWarning, ...(fallback.proposal?.warnings ?? [])],
+        },
+        warnings: [fallbackWarning, ...(fallback.warnings ?? [])],
       },
-      warnings: [fallbackWarning, ...(fallback.warnings ?? [])],
-    });
+      { headers: rateHeaders }
+    );
   }
 }

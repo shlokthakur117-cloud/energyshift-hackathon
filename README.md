@@ -18,7 +18,7 @@
 - **Locked & Started Jobs:** Pin already-running (`started`) or supervisor-locked (`locked`) jobs at their assigned slots during recalculation.
 - **Deterministic Explanations:** Every move explanation (`Peak Avoidance`, `Cost Reduction`, `Displacement Tradeoff`, `Locked / Started Fixed`, `Unchanged Optimal`) is computed directly from baseline vs. proposed slot placements and costs.
 - **Editing, CSV Import/Export & Local Persistence:** Edit jobs (responsive card view on mobile, inline table on desktop), hourly or range tariffs, working windows, and downtime; import/export Jobs and Tariffs via RFC-4180 CSV; save drafts and acceptance audit history in `localStorage` with edit-drift detection; export accepted or proposed schedules to CSV and JSON.
-- **Optional Server-Side Gemini Endpoints with Fallback & Rate Limiting:** `/api/copilot` and `/api/draft-job` use `@google/genai` (`gemini-4-hydrogen`) when `GEMINI_API_KEY` is configured on the server, paired with bounded payloads, 25s timeouts, per-IP rate limiting, and automatic deterministic fallbacks.
+- **Optional Server-Side Gemini Endpoints with Fallback & Rate Limiting:** `/api/copilot` and `/api/draft-job` use `@google/genai` (`gemini-4-hydrogen` with `thinking_level: "low"`, plus at most one bounded transient retry on `gemini-3.5-flash-lite`) when `GEMINI_API_KEY` is configured on the server, paired with bounded payloads, 12s per-attempt timeouts, best-effort per-isolate rate limiting, and automatic deterministic fallbacks.
 
 ---
 
@@ -66,7 +66,7 @@ npm run dev
 Open [http://localhost:3000](http://localhost:3000).
 
 ### Environment Variables (Optional)
-No backend database or API key is required for the core workflow. If you want Gemini-assisted natural-language job drafting in the optional **AI Draft Job** modal:
+No backend database or API key is required for the core workflow. If you want Gemini-assisted natural-language scenario proposals and job drafting:
 
 1. Copy `.env.example` to `.env.local`:
    ```bash
@@ -74,12 +74,17 @@ No backend database or API key is required for the core workflow. If you want Ge
    ```
 2. Set `GEMINI_API_KEY=...` in `.env.local` (server-side only; never use `NEXT_PUBLIC_`).
 
-Without `GEMINI_API_KEY`, `/api/copilot` and `/api/draft-job` automatically fall back to deterministic local parsers. Note that adding or updating environment variables in Vercel Production requires creating a new Production deployment before the live site uses them.
+Without `GEMINI_API_KEY`, or when Gemini returns a transient `503 high demand` capacity error or timeout, `/api/copilot` and `/api/draft-job` automatically fall back to deterministic local parsers and display their source honestly in the UI. Note that adding or updating environment variables in Vercel Production requires creating a new Production deployment before the live site uses them.
+
+### Quick Demo Flow (Local or Vercel)
+1. **Default Sample (`Sample: Bottleneck Press Line A`):** Inspect `Proven Optimal` status, Baseline vs. Proposed cost, Peak Energy Avoided, On-Time Jobs, and pinned `JOB-101`.
+2. **What-If Scenario Copilot:** Choose an example request (e.g., `Set the tariff from 16:00 to 20:00 to $0.50 per kWh.`), click **Propose Changes**, review the proposed edits and solver simulation preview, then click **Apply Proposed Changes** (or **Discard Proposal**).
+3. **Infeasible Diagnostics Demo:** Switch via the **Guided Demo Path** to `Sample: Overbooked Maintenance Conflict (Infeasible Demo)` to confirm blocking constraints and affected jobs are named cleanly without misleading savings, then click **Return to Default Scenario**.
 
 ### Verification Commands
 ```bash
 npm run typecheck   # TypeScript strict check
-npm test            # Vitest unit tests (scheduler + data/CSV/persistence)
+npm test            # Vitest suite (scheduler, data/CSV/persistence, copilot & API safety)
 npm run build       # Production Next.js build
 ```
 
@@ -112,3 +117,4 @@ vercel deploy
 3. **Manual / CSV Inputs Only:** Does not connect to live utility pricing APIs, perform tariff forecasting, or send automated PLC/MES machine commands.
 4. **Local Browser Persistence:** Scenarios and accepted schedule logs are stored in `localStorage` on the user's browser; clearing browser data removes saved drafts unless exported as CSV/JSON.
 5. **Combinatorial Search Limit:** Exact Branch-and-Bound proves optimality quickly for typical single-shift job counts (e.g., 5–15 jobs). Very large custom datasets exceeding 500,000 search nodes return a clearly labeled `Heuristic Recommendation` instead of `Proven Optimal`.
+6. **In-Memory API Rate Limiting:** `/api/copilot` and `/api/draft-job` apply a best-effort in-memory per-IP limit (25 req/min per warm server isolate). Because serverless instances do not share process memory across cold starts or concurrent workers, durable global quotas require external storage (e.g., Redis) or platform WAF rules.
