@@ -35,12 +35,12 @@ export function GuidedDemoBar({
       className="rounded-xl border border-sky-200 bg-gradient-to-r from-sky-50/90 via-white to-slate-50 shadow-xs"
     >
       <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
-        <div className="flex items-center gap-2">
+        <div className="flex min-w-0 items-center gap-2">
           <Compass className="h-4 w-4 shrink-0 text-sky-700" aria-hidden="true" />
           <h2 className="text-xs font-bold uppercase tracking-wider text-sky-950">
             Guided Demo Path
           </h2>
-          <span className="hidden text-xs text-slate-600 sm:inline">
+          <span className="hidden text-xs text-slate-700 sm:inline">
             Walk through sample optimization, what-if copilot, and infeasibility diagnostics
           </span>
         </div>
@@ -108,7 +108,7 @@ export function GuidedDemoBar({
                 </span>
               )}
             </div>
-            <p className="mt-1 text-[11px] leading-relaxed text-slate-600">
+            <p className="mt-1 text-[11px] leading-relaxed text-slate-700">
               Inspect Press Line A (24h TOU): compare Baseline vs. Proven Optimal cost while keeping started JOB-101 pinned.
             </p>
           </button>
@@ -134,7 +134,7 @@ export function GuidedDemoBar({
                 Review &amp; Apply
               </span>
             </div>
-            <p className="mt-1 text-[11px] leading-relaxed text-slate-600">
+            <p className="mt-1 text-[11px] leading-relaxed text-slate-700">
               Preview an AI-parsed tariff or deadline change before applying, then let the deterministic solver recompute.
             </p>
           </button>
@@ -166,7 +166,7 @@ export function GuidedDemoBar({
                 </span>
               )}
             </div>
-            <p className="mt-1 text-[11px] leading-relaxed text-slate-600">
+            <p className="mt-1 text-[11px] leading-relaxed text-slate-700">
               See how a 4h outage blocks tight deadlines, names conflicting jobs, and refuses misleading savings.
             </p>
           </button>

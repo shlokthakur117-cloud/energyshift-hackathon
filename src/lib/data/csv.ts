@@ -7,14 +7,20 @@ import type {
   TariffSlot,
   TariffTier,
 } from '@/types/energyshift';
+import { computeInputFingerprint } from './persistence';
 
-const VALID_TIERS: ReadonlySet<TariffTier> = new Set([
-  'off-peak',
-  'mid-peak',
-  'shoulder',
-  'peak',
-  'custom',
-]);
+const VALID_TIER_BY_KEY: Readonly<Record<string, TariffTier>> = {
+  'off-peak': 'off-peak',
+  'mid-peak': 'mid-peak',
+  shoulder: 'shoulder',
+  peak: 'peak',
+  custom: 'custom',
+};
+
+const REQUIRED_TARIFF_FIELDS: readonly TariffCanonicalField[] = [
+  'slot',
+  'pricePerKwh',
+];
 
 interface ParsedCsvRow {
   lineNumber: number;
@@ -581,7 +587,7 @@ export function parseTariffsCsv(
     columnMap.set(canonical, idx);
   });
 
-  const missingColumns = (['slot', 'pricePerKwh'] as TariffCanonicalField[]).filter(
+  const missingColumns = REQUIRED_TARIFF_FIELDS.filter(
     (field) => !columnMap.has(field)
   );
   if (missingColumns.length > 0) {
@@ -658,13 +664,14 @@ export function parseTariffsCsv(
 
     let tier: TariffTier = 'custom';
     if (hasTierCol) {
-      const rawTier = getCell('tier').trim().toLowerCase() as TariffTier;
-      if (!VALID_TIERS.has(rawTier)) {
+      const normalizedTier = getCell('tier').trim().toLowerCase();
+      const parsedTier = VALID_TIER_BY_KEY[normalizedTier];
+      if (!parsedTier) {
         rowErrors.push(
           `${rowLabel}: invalid tier "${getCell('tier').trim()}". Expected one of: off-peak, mid-peak, shoulder, peak, custom.`
         );
       } else {
-        tier = rawTier;
+        tier = parsedTier;
       }
     }
 
@@ -770,8 +777,16 @@ export function exportScheduleCsv(
     ? `${formatSignedCurrency(currency, result.savings.costDelta)} (${result.savings.costSavingsPct.toFixed(1)}%)`
     : 'N/A';
 
-  const acceptedStr = acceptedRecord
-    ? `YES (${sanitizeCommentText(acceptedRecord.acceptanceId)} at ${sanitizeCommentText(acceptedRecord.acceptedAt)})`
+  const effectiveAcceptedRecord =
+    acceptedRecord &&
+    result.feasible &&
+    result.optimalityStatus !== 'infeasible' &&
+    acceptedRecord.inputFingerprint === computeInputFingerprint(scenario)
+      ? acceptedRecord
+      : null;
+
+  const acceptedStr = effectiveAcceptedRecord
+    ? `YES (${sanitizeCommentText(effectiveAcceptedRecord.acceptanceId)} at ${sanitizeCommentText(effectiveAcceptedRecord.acceptedAt)})`
     : 'NO';
 
   const metadataLines = [
@@ -852,6 +867,14 @@ export function exportScheduleJson(
   result: OptimizationResult,
   acceptedRecord?: AcceptedScheduleRecord | null
 ): string {
+  const effectiveAcceptedRecord =
+    acceptedRecord &&
+    result.feasible &&
+    result.optimalityStatus !== 'infeasible' &&
+    acceptedRecord.inputFingerprint === computeInputFingerprint(scenario)
+      ? acceptedRecord
+      : null;
+
   const disclaimer = scenario.isSampleData
     ? 'EnergyShift decision-support export. SAMPLE DATA: verify electricity tariffs, machine availability, and job due times against live plant systems before execution.'
     : 'EnergyShift decision-support export. Verify electricity tariffs, machine availability, and job due times against live plant systems before execution.';
@@ -863,7 +886,7 @@ export function exportScheduleJson(
       isSampleData: scenario.isSampleData,
       scenario,
       result,
-      acceptedRecord: acceptedRecord ?? null,
+      acceptedRecord: effectiveAcceptedRecord,
     },
     null,
     2

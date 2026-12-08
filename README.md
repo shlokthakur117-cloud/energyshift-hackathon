@@ -11,14 +11,14 @@
 - **Instant Sample Launch:** Loads with realistic 24-hour Time-of-Use (TOU) sample scenarios (`Sample: Bottleneck Press Line A`, `Sample: Induction Furnace Shift`, and an `Infeasible Maintenance Conflict` demo).
 - **Baseline vs. Optimized Timeline:** Compares an Earliest Due Date (EDD) / tariff-unaware baseline dispatch against a lower-cost feasible schedule alongside hourly tariff bands, plant operating windows, and planned maintenance downtime.
 - **Deterministic Exact Optimization:** Uses a single-machine **Branch-and-Bound** solver (with MRV ordering, capacity bounds, and admissible lower bounds) that minimizes exact slot-by-slot energy cost.
-  - Reports **`Proven Optimal`** only when exhaustive search completes within the node budget (`500,000` nodes by default).
-  - Reports **`Heuristic Recommendation`** (never "Optimal") if a large custom instance hits the search budget.
+  - Reports **`Proven Optimal`** only when exhaustive search completes within both the node budget (`500,000` nodes by default) and wall-clock budget (`2,500 ms` by default).
+  - Reports **`Heuristic Recommendation`** (never "Optimal") if a large custom instance reaches either the node or time budget.
   - Never reports an infeasible schedule as optimized; runs conflict isolation (capacity, downtime, locked collisions, and Minimal Unsatisfiable Subset detection) to name blocking constraints and affected jobs.
 - **Guided Demo Path & Safe AI Scenario Copilot:** Includes a judge walkthrough bar (`Load Default -> What-If Copilot -> Infeasible Diagnostics`) plus a preview-first **Scenario Copilot** (`/api/copilot`) that translates plain-language edits into validated input patches with before/after solver comparisons and honest fallback behavior without ever letting AI compute or accept schedules.
 - **Locked & Started Jobs:** Pin already-running (`started`) or supervisor-locked (`locked`) jobs at their assigned slots during recalculation.
 - **Deterministic Explanations:** Every move explanation (`Peak Avoidance`, `Cost Reduction`, `Displacement Tradeoff`, `Locked / Started Fixed`, `Unchanged Optimal`) is computed directly from baseline vs. proposed slot placements and costs.
-- **Editing, CSV Import/Export & Local Persistence:** Edit jobs (responsive card view on mobile, inline table on desktop), hourly or range tariffs, working windows, and downtime; import/export Jobs and Tariffs via RFC-4180 CSV; save drafts and acceptance audit history in `localStorage` with edit-drift detection; export accepted or proposed schedules to CSV and JSON.
-- **Optional Server-Side Gemini Endpoints with Fallback & Rate Limiting:** `/api/copilot` and `/api/draft-job` use `@google/genai` (`gemini-4-hydrogen` with `thinking_level: "low"`, plus at most one bounded transient retry on `gemini-3.5-flash-lite`) when `GEMINI_API_KEY` is configured on the server, paired with bounded payloads, 12s per-attempt timeouts, best-effort per-isolate rate limiting, and automatic deterministic fallbacks.
+- **Editing, CSV Import/Export, Accessibility & Local Persistence:** Edit jobs (responsive card view on mobile, inline table on desktop), hourly or range tariffs, working windows, and downtime; navigate an accessible WAI-ARIA `grid` timeline with non-color-only tier/pin/track encodings and keyboard focus-trapped dialogs; import/export Jobs and Tariffs via RFC-4180 CSV; save drafts and acceptance audit history in `localStorage` with edit-drift detection that prevents stale `Accepted` metadata on modified or infeasible exports.
+- **Optional Server-Side Gemini Endpoints with Fallback & Rate Limiting:** `/api/copilot` and `/api/draft-job` use `@google/genai` (`gemini-4-hydrogen` with `thinking_level: "low"`, plus at most one bounded transient retry on `gemini-3.5-flash-lite` via `retries: { strategy: 'none' }`) when `GEMINI_API_KEY` is configured on the server, paired with minimized prompt context (no internal operator notes), bounded payloads, 12s per-attempt timeouts, secret redaction, strict model JSON rejection on malformed output, best-effort per-isolate rate limiting, and automatic deterministic fallbacks on outage/timeout.
 
 ---
 
@@ -43,7 +43,7 @@ src/
 │       ├── sampleScenarios.ts # 3 sample scenarios (2 feasible, 1 infeasible demo)
 │       ├── csv.ts             # RFC-4180 parser & CSV/JSON schedule exporters
 │       └── persistence.ts     # SSR-safe localStorage state & input fingerprint hashing
-├── components/                # Responsive operations UI (timeline, editors, copilot, guided demo)
+├── components/                # Responsive operations UI + SSR accessibility tests (timeline, editors, copilot, guided demo)
 └── app/
     ├── page.tsx               # App Router entry
     ├── EnergyShiftApp.tsx     # Client module wiring
@@ -84,7 +84,7 @@ Without `GEMINI_API_KEY`, or when Gemini returns a transient `503 high demand` c
 ### Verification Commands
 ```bash
 npm run typecheck   # TypeScript strict check
-npm test            # Vitest suite (scheduler, data/CSV/persistence, copilot & API safety)
+npm test            # Vitest suite (scheduler, data/CSV/persistence, copilot & API safety, SSR UI/a11y)
 npm run build       # Production Next.js build
 ```
 
@@ -116,5 +116,5 @@ vercel deploy
 2. **Discrete Uniform Time Slots:** Jobs occupy contiguous integer slots (default 1 hour per slot); sub-slot preemption or splitting across downtime is disallowed by design.
 3. **Manual / CSV Inputs Only:** Does not connect to live utility pricing APIs, perform tariff forecasting, or send automated PLC/MES machine commands.
 4. **Local Browser Persistence:** Scenarios and accepted schedule logs are stored in `localStorage` on the user's browser; clearing browser data removes saved drafts unless exported as CSV/JSON.
-5. **Combinatorial Search Limit:** Exact Branch-and-Bound proves optimality quickly for typical single-shift job counts (e.g., 5–15 jobs). Very large custom datasets exceeding 500,000 search nodes return a clearly labeled `Heuristic Recommendation` instead of `Proven Optimal`.
+5. **Combinatorial Search Limit:** Exact Branch-and-Bound proves optimality quickly for typical single-shift job counts (e.g., 5–15 jobs). Very large custom datasets exceeding `500,000` search nodes or the `2,500 ms` time budget return a clearly labeled `Heuristic Recommendation` instead of `Proven Optimal`.
 6. **In-Memory API Rate Limiting:** `/api/copilot` and `/api/draft-job` apply a best-effort in-memory per-IP limit (25 req/min per warm server isolate). Because serverless instances do not share process memory across cold starts or concurrent workers, durable global quotas require external storage (e.g., Redis) or platform WAF rules.

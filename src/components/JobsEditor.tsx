@@ -22,7 +22,7 @@ import type {
   OptimizationResult,
   ValidationIssue,
 } from '@/types/energyshift';
-import { formatKwh } from './uiHelpers';
+import { formatKwh, formatSafeSlotTime, generateUniqueJobId } from './uiHelpers';
 
 export interface JobsEditorProps {
   jobs: JobInput[];
@@ -34,15 +34,21 @@ export interface JobsEditorProps {
   onUpdateJobs: (nextJobs: JobInput[]) => void;
 }
 
-function generateUniqueJobId(existingJobs: JobInput[], basePrefix = 'JOB'): string {
-  const existing = new Set(existingJobs.map((j) => j.id.trim().toUpperCase()));
-  for (let i = existingJobs.length + 1; i < existingJobs.length + 500; i += 1) {
-    const candidate = `${basePrefix}-${String(i).padStart(2, '0')}`;
-    if (!existing.has(candidate.toUpperCase())) {
-      return candidate;
-    }
+function getJobRowIssues(
+  job: JobInput,
+  duplicateIds: ReadonlySet<string>,
+  horizon: number,
+  scheduler: SchedulerModuleContract
+): ValidationIssue[] {
+  const issues = [...scheduler.validateJobInput(job, horizon)];
+  if (duplicateIds.has(job.id.trim().toLowerCase())) {
+    issues.push({
+      field: 'id',
+      jobId: job.id,
+      message: `Duplicate Job ID "${job.id}" — IDs must be unique.`,
+    });
   }
-  return `${basePrefix}-${Date.now().toString().slice(-4)}`;
+  return issues;
 }
 
 export function JobsEditor({
@@ -167,6 +173,17 @@ export function JobsEditor({
       duplicated,
       ...jobs.slice(index + 1),
     ];
+    setExpandedCards((prev) => {
+      const next: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        const match = k.match(/^card-(\d+)$/);
+        if (!match) continue;
+        const idx = Number.parseInt(match[1], 10);
+        next[idx > index ? `card-${idx + 1}` : k] = v;
+      }
+      next[`card-${index + 1}`] = true;
+      return next;
+    });
     onUpdateJobs(nextJobs);
     onSelectJob(duplicated.id);
   };
@@ -174,6 +191,17 @@ export function JobsEditor({
   const handleDelete = (index: number) => {
     const removed = jobs[index];
     const nextJobs = jobs.filter((_, idx) => idx !== index);
+    setExpandedCards((prev) => {
+      const next: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        const match = k.match(/^card-(\d+)$/);
+        if (!match) continue;
+        const idx = Number.parseInt(match[1], 10);
+        if (idx === index) continue;
+        next[idx > index ? `card-${idx - 1}` : k] = v;
+      }
+      return next;
+    });
     onUpdateJobs(nextJobs);
     if (removed && removed.id === selectedJobId) {
       onSelectJob(null);
@@ -244,7 +272,7 @@ export function JobsEditor({
             Production Jobs Queue ({jobs.length} jobs · {formatKwh(totalKwh)}{' '}
             kWh total)
           </h2>
-          <p className="text-xs text-slate-500">
+          <p className="text-xs text-slate-600">
             Adjust job durations, release/due slots, or toggle Lock / Started to
             pin active machine operations.
           </p>
@@ -286,6 +314,8 @@ export function JobsEditor({
 
           <button
             type="button"
+            aria-expanded={showAddForm}
+            aria-controls="add-job-form"
             onClick={() => {
               if (!showAddForm) {
                 setNewJob((prev) => ({
@@ -307,14 +337,15 @@ export function JobsEditor({
       {/* Add New Job Form */}
       {showAddForm && (
         <form
+          id="add-job-form"
           onSubmit={handleAddJobSubmit}
           className="border-b border-slate-200 bg-slate-50/80 p-4"
         >
           <div className="mb-3 flex items-center justify-between">
-            <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-700">
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-800">
               Add New Job to Scenario
             </h3>
-            <span className="text-[11px] text-slate-500 tabular-nums">
+            <span className="text-[11px] text-slate-600 tabular-nums">
               Valid slot bounds: 0 to {horizon}
             </span>
           </div>
@@ -332,7 +363,7 @@ export function JobsEditor({
                 type="text"
                 value={newJob.id}
                 onChange={(e) => setNewJob({ ...newJob, id: e.target.value })}
-                className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 font-mono text-xs text-slate-900 focus:border-sky-500 focus:outline-none"
+                className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 font-mono text-xs text-slate-900 focus:border-sky-600"
                 required
               />
             </div>
@@ -349,7 +380,7 @@ export function JobsEditor({
                 type="text"
                 value={newJob.name}
                 onChange={(e) => setNewJob({ ...newJob, name: e.target.value })}
-                className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 focus:border-sky-500 focus:outline-none"
+                className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 focus:border-sky-600"
                 required
               />
             </div>
@@ -373,7 +404,7 @@ export function JobsEditor({
                     duration: Math.max(1, Number.parseInt(e.target.value || '1', 10)),
                   })
                 }
-                className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 tabular-nums focus:border-sky-500 focus:outline-none"
+                className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 tabular-nums focus:border-sky-600"
               />
             </div>
 
@@ -397,7 +428,7 @@ export function JobsEditor({
                     energyPerSlot: Number.parseFloat(e.target.value || '0'),
                   })
                 }
-                className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 tabular-nums focus:border-sky-500 focus:outline-none"
+                className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 tabular-nums focus:border-sky-600"
               />
             </div>
 
@@ -406,7 +437,7 @@ export function JobsEditor({
                 htmlFor="new-job-earliest"
                 className="block text-[11px] font-medium text-slate-700"
               >
-                Earliest ({scheduler.formatSlotTime(newJob.earliestStart, machine)})
+                Earliest ({formatSafeSlotTime(newJob.earliestStart, machine, scheduler)})
               </label>
               <input
                 id="new-job-earliest"
@@ -420,7 +451,7 @@ export function JobsEditor({
                     earliestStart: Number.parseInt(e.target.value || '0', 10),
                   })
                 }
-                className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 tabular-nums focus:border-sky-500 focus:outline-none"
+                className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 tabular-nums focus:border-sky-600"
               />
             </div>
 
@@ -429,7 +460,7 @@ export function JobsEditor({
                 htmlFor="new-job-due"
                 className="block text-[11px] font-medium text-slate-700"
               >
-                Due ({scheduler.formatSlotTime(newJob.dueTime, machine)})
+                Due ({formatSafeSlotTime(newJob.dueTime, machine, scheduler)})
               </label>
               <input
                 id="new-job-due"
@@ -443,7 +474,7 @@ export function JobsEditor({
                     dueTime: Number.parseInt(e.target.value || String(horizon), 10),
                   })
                 }
-                className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 tabular-nums focus:border-sky-500 focus:outline-none"
+                className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 tabular-nums focus:border-sky-600"
               />
             </div>
 
@@ -536,7 +567,7 @@ export function JobsEditor({
             <button
               type="submit"
               disabled={newJobIssues.length > 0}
-              className="rounded-md bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300"
+              className="rounded-md bg-emerald-700 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-800 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-600"
             >
               Confirm Add Job
             </button>
@@ -548,18 +579,11 @@ export function JobsEditor({
       {viewMode === 'cards' ? (
         <div className="space-y-3 p-4">
           {jobs.map((job, index) => {
-            const issues = scheduler.validateJobInput(job, horizon);
-            if (duplicateIds.has(job.id.trim().toLowerCase())) {
-              issues.push({
-                field: 'id',
-                jobId: job.id,
-                message: `Duplicate Job ID "${job.id}" — IDs must be unique.`,
-              });
-            }
+            const issues = getJobRowIssues(job, duplicateIds, horizon, scheduler);
 
             const isFixed = job.locked || job.started;
             const isSelected = selectedJobId === job.id;
-            const cardKey = `card-${index}-${job.id}`;
+            const cardKey = `card-${index}`;
             const isCardExpanded =
               expandedCards[cardKey] ?? (isSelected || issues.length > 0);
             const proposedPlacement = result.proposed?.placements.find(
@@ -603,17 +627,8 @@ export function JobsEditor({
                       </span>
                       <span>
                         Window:{' '}
-                        {Number.isFinite(job.earliestStart) &&
-                        job.earliestStart >= 0 &&
-                        job.earliestStart <= horizon
-                          ? scheduler.formatSlotTime(job.earliestStart, machine)
-                          : 'Invalid'}
-                        –
-                        {Number.isFinite(job.dueTime) &&
-                        job.dueTime >= 0 &&
-                        job.dueTime <= horizon
-                          ? scheduler.formatSlotTime(job.dueTime, machine)
-                          : 'Invalid'}
+                        {formatSafeSlotTime(job.earliestStart, machine, scheduler)}–
+                        {formatSafeSlotTime(job.dueTime, machine, scheduler)}
                       </span>
                       {proposedPlacement && (
                         <span className="font-medium text-sky-900">
@@ -632,6 +647,8 @@ export function JobsEditor({
                     type="button"
                     onClick={() => toggleCardExpanded(cardKey)}
                     aria-expanded={isCardExpanded}
+                    aria-controls={`card-job-${index}-details`}
+                    aria-label={`${isCardExpanded ? 'Finish editing' : 'Edit'} job ${job.id}`}
                     className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-800 hover:bg-slate-50"
                   >
                     {isCardExpanded ? (
@@ -647,7 +664,7 @@ export function JobsEditor({
                 </div>
 
                 {isCardExpanded && (
-                  <div className="mt-3 space-y-3 border-t border-slate-200 pt-3">
+                  <div id={`card-job-${index}-details`} className="mt-3 space-y-3 border-t border-slate-200 pt-3">
                     <div className="grid grid-cols-2 gap-2.5">
                       <div>
                         <label
@@ -780,10 +797,11 @@ export function JobsEditor({
                           type="button"
                           onClick={() => handleToggleLock(index)}
                           aria-pressed={job.locked}
+                          aria-label={`Lock job ${job.id}`}
                           className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-semibold ${
                             job.locked
                               ? 'border-slate-800 bg-slate-800 text-white'
-                              : 'border-slate-300 bg-white text-slate-700'
+                              : 'border-slate-300 bg-white text-slate-800'
                           }`}
                         >
                           {job.locked ? (
@@ -797,10 +815,11 @@ export function JobsEditor({
                           type="button"
                           onClick={() => handleToggleStarted(index)}
                           aria-pressed={job.started}
+                          aria-label={`Mark job ${job.id} started`}
                           className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-semibold ${
                             job.started
                               ? 'border-indigo-700 bg-indigo-700 text-white'
-                              : 'border-slate-300 bg-white text-slate-700'
+                              : 'border-slate-300 bg-white text-slate-800'
                           }`}
                         >
                           <Play className="h-3 w-3" aria-hidden="true" />
@@ -909,14 +928,7 @@ export function JobsEditor({
             </thead>
             <tbody className="divide-y divide-slate-200">
               {jobs.map((job, index) => {
-                const issues = scheduler.validateJobInput(job, horizon);
-                if (duplicateIds.has(job.id.trim().toLowerCase())) {
-                  issues.push({
-                    field: 'id',
-                    jobId: job.id,
-                    message: `Duplicate Job ID "${job.id}" — IDs must be unique.`,
-                  });
-                }
+                const issues = getJobRowIssues(job, duplicateIds, horizon, scheduler);
 
                 const isFixed = job.locked || job.started;
                 const isSelected = selectedJobId === job.id;
@@ -946,7 +958,7 @@ export function JobsEditor({
                           onChange={(e) =>
                             updateJobAt(index, { id: e.target.value })
                           }
-                          className="w-20 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-xs font-semibold text-slate-900 focus:border-sky-500 focus:outline-none"
+                          className="w-20 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-xs font-semibold text-slate-900 focus:border-sky-600"
                         />
                       </td>
 
@@ -961,7 +973,7 @@ export function JobsEditor({
                           onChange={(e) =>
                             updateJobAt(index, { name: e.target.value })
                           }
-                          className="w-40 min-w-[140px] rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 focus:border-sky-500 focus:outline-none sm:w-48"
+                          className="w-40 min-w-[140px] rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 focus:border-sky-600 sm:w-48"
                         />
                         {proposedPlacement && (
                           <div className="mt-1 text-[10px] text-slate-600 tabular-nums">
@@ -990,7 +1002,7 @@ export function JobsEditor({
                               duration: Number.parseInt(e.target.value || '1', 10),
                             })
                           }
-                          className="w-16 rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 tabular-nums focus:border-sky-500 focus:outline-none"
+                          className="w-16 rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 tabular-nums focus:border-sky-600"
                         />
                         <div className="mt-1 text-[10px] text-slate-600 tabular-nums">
                           {formatKwh(
@@ -1016,7 +1028,7 @@ export function JobsEditor({
                               energyPerSlot: Number.parseFloat(e.target.value || '0'),
                             })
                           }
-                          className="w-20 rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 tabular-nums focus:border-sky-500 focus:outline-none"
+                          className="w-20 rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 tabular-nums focus:border-sky-600"
                         />
                       </td>
 
@@ -1038,14 +1050,10 @@ export function JobsEditor({
                               ),
                             })
                           }
-                          className="w-16 rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 tabular-nums focus:border-sky-500 focus:outline-none"
+                          className="w-16 rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 tabular-nums focus:border-sky-600"
                         />
                         <div className="mt-1 text-[10px] text-slate-600 tabular-nums">
-                          {Number.isFinite(job.earliestStart) &&
-                          job.earliestStart >= 0 &&
-                          job.earliestStart <= horizon
-                            ? scheduler.formatSlotTime(job.earliestStart, machine)
-                            : 'Invalid'}
+                          {formatSafeSlotTime(job.earliestStart, machine, scheduler)}
                         </div>
                       </td>
 
@@ -1064,14 +1072,10 @@ export function JobsEditor({
                               dueTime: Number.parseInt(e.target.value || '1', 10),
                             })
                           }
-                          className="w-16 rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 tabular-nums focus:border-sky-500 focus:outline-none"
+                          className="w-16 rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 tabular-nums focus:border-sky-600"
                         />
                         <div className="mt-1 text-[10px] text-slate-600 tabular-nums">
-                          {Number.isFinite(job.dueTime) &&
-                          job.dueTime >= 0 &&
-                          job.dueTime <= horizon
-                            ? scheduler.formatSlotTime(job.dueTime, machine)
-                            : 'Invalid'}
+                          {formatSafeSlotTime(job.dueTime, machine, scheduler)}
                         </div>
                       </td>
 
@@ -1082,6 +1086,7 @@ export function JobsEditor({
                             type="button"
                             onClick={() => handleToggleLock(index)}
                             aria-pressed={job.locked}
+                            aria-label={`Lock job ${job.id}`}
                             title={
                               job.locked
                                 ? 'Unlock job so optimizer can shift it'
@@ -1090,7 +1095,7 @@ export function JobsEditor({
                             className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-semibold transition ${
                               job.locked
                                 ? 'border-slate-800 bg-slate-800 text-white'
-                                : 'border-slate-300 bg-white text-slate-600 hover:bg-slate-50'
+                                : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
                             }`}
                           >
                             {job.locked ? (
@@ -1105,6 +1110,7 @@ export function JobsEditor({
                             type="button"
                             onClick={() => handleToggleStarted(index)}
                             aria-pressed={job.started}
+                            aria-label={`Mark job ${job.id} started`}
                             title={
                               job.started
                                 ? 'Mark job as not started'
@@ -1113,7 +1119,7 @@ export function JobsEditor({
                             className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-semibold transition ${
                               job.started
                                 ? 'border-indigo-700 bg-indigo-700 text-white'
-                                : 'border-slate-300 bg-white text-slate-600 hover:bg-slate-50'
+                                : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
                             }`}
                           >
                             <Play className="h-3 w-3" aria-hidden="true" />
@@ -1142,7 +1148,7 @@ export function JobsEditor({
                                   ),
                                 })
                               }
-                              className="w-16 rounded border border-slate-400 bg-slate-50 px-2 py-1 text-xs font-semibold text-slate-900 tabular-nums focus:border-sky-500 focus:outline-none"
+                              className="w-16 rounded border border-slate-400 bg-slate-50 px-2 py-1 text-xs font-semibold text-slate-900 tabular-nums focus:border-sky-600"
                             />
                             <div className="mt-1 text-[10px] text-slate-600 tabular-nums">
                               {job.fixedStartSlot !== null &&

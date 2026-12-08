@@ -21,7 +21,7 @@ export interface SchedulerModuleContract {
   ) => ValidationIssue[];
   optimizeSchedule: (
     scenario: ScenarioData,
-    options?: { nodeBudget?: number }
+    options?: { nodeBudget?: number; timeBudgetMs?: number }
   ) => OptimizationResult;
   formatSlotTime: (slot: number, machine: MachineConfig) => string;
   formatSlotRange: (

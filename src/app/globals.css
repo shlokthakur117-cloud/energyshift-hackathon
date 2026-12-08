@@ -6,10 +6,17 @@
   --ink-primary: #0f172a;
   --ink-muted: #475569;
   --border-subtle: #cbd5e1;
-  --accent-emerald: #059669;
-  --accent-amber: #d97706;
-  --accent-rose: #e11d48;
-  --accent-sky: #0284c7;
+  --accent-emerald: #047857;
+  --accent-amber: #b45309;
+  --accent-rose: #be123c;
+  --accent-sky: #0369a1;
+  --timeline-label-col: 132px;
+}
+
+@media (min-width: 640px) {
+  :root {
+    --timeline-label-col: 176px;
+  }
 }
 
 body {

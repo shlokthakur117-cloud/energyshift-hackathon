@@ -610,4 +610,72 @@ describe('fingerprint & persistence', () => {
       })
     ).not.toThrow();
   });
+
+  it('rejects malformed nested persisted scenarios/records and omits stale accepted metadata from exports', () => {
+    const mockStorage = createMockStorage();
+    Object.defineProperty(globalThis, 'window', {
+      value: { localStorage: mockStorage },
+      configurable: true,
+      writable: true,
+    });
+
+    const base = getDefaultScenario();
+
+    // Missing workingWindows/downtimeWindows or malformed tariff tier -> null
+    const badNested = {
+      ...base,
+      tariffs: base.tariffs.slice(0, 5),
+    };
+    mockStorage.setItem('energyshift.activeScenario.v1', JSON.stringify(badNested));
+    expect(loadPersistedScenario()).toBeNull();
+
+    // Accepted record with NaN/null cost -> filtered out cleanly
+    const badHistory = [
+      {
+        acceptanceId: 'acc-bad',
+        acceptedAt: '2026-01-15T10:00:00.000Z',
+        scenarioId: base.id,
+        scenarioName: base.name,
+        isSampleData: true,
+        optimalityStatus: 'proven_optimal',
+        baselineCost: 'NaN',
+        acceptedCost: 80,
+        costSavings: 20,
+        costSavingsPct: 20,
+        totalEnergyKwh: 200,
+        onTimeJobs: 3,
+        totalJobs: 3,
+        placements: [],
+        summaryBullets: [],
+        inputFingerprint: computeInputFingerprint(base),
+      },
+    ];
+    mockStorage.setItem('energyshift.acceptedHistory.v1', JSON.stringify(badHistory));
+    expect(loadAcceptedHistory()).toEqual([]);
+
+    // Stale acceptedRecord (fingerprint mismatch or infeasible result) omitted from exports
+    const result = buildMockOptimizationResult(base);
+    const staleAccepted: AcceptedScheduleRecord = {
+      acceptanceId: 'acc-stale',
+      acceptedAt: '2026-01-15T09:30:00.000Z',
+      scenarioId: base.id,
+      scenarioName: base.name,
+      isSampleData: true,
+      optimalityStatus: 'proven_optimal',
+      baselineCost: 69.6,
+      acceptedCost: 31.2,
+      costSavings: 38.4,
+      costSavingsPct: 55.17,
+      totalEnergyKwh: 330,
+      onTimeJobs: 2,
+      totalJobs: 2,
+      placements: result.proposed!.placements,
+      summaryBullets: [],
+      inputFingerprint: 'esfp-stale0000',
+    };
+    const staleCsv = exportScheduleCsv(base, result, staleAccepted);
+    expect(staleCsv).toContain('# Accepted: NO');
+    const staleJson = JSON.parse(exportScheduleJson(base, result, staleAccepted));
+    expect(staleJson.acceptedRecord).toBeNull();
+  });
 });

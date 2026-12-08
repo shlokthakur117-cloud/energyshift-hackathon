@@ -62,8 +62,9 @@ export function InfeasibilityPanel({
 }: InfeasibilityPanelProps) {
   return (
     <section
+      role="region"
       aria-label="Schedule infeasibility diagnostics"
-      className="rounded-xl border border-rose-300 bg-rose-50/50 p-4 shadow-xs sm:p-5"
+      className="rounded-xl border-2 border-rose-300 bg-rose-50/60 p-4 shadow-xs sm:p-5"
     >
       <div className="flex items-start gap-3">
         <div className="rounded-lg bg-rose-100 p-2 text-rose-700">
@@ -155,7 +156,7 @@ export function InfeasibilityPanel({
 
                 {detail.affectedJobIds.length > 0 && (
                   <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-                    <span className="text-[11px] font-medium text-slate-500">
+                    <span className="text-[11px] font-medium text-slate-700">
                       Affected jobs:
                     </span>
                     {detail.affectedJobIds.map((jobId) =>
@@ -164,14 +165,15 @@ export function InfeasibilityPanel({
                           key={jobId}
                           type="button"
                           onClick={() => onSelectJob(jobId)}
-                          className="rounded border border-slate-300 bg-slate-50 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-slate-800 hover:border-sky-400 hover:bg-sky-50"
+                          aria-label={`Inspect affected job ${jobId} in timeline`}
+                          className="rounded border border-slate-300 bg-slate-50 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-slate-900 hover:border-sky-500 hover:bg-sky-50"
                         >
                           {jobId}
                         </button>
                       ) : (
                         <span
                           key={jobId}
-                          className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-slate-800"
+                          className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-slate-900"
                         >
                           {jobId}
                         </span>

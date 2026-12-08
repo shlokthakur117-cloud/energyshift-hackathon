@@ -11,6 +11,7 @@ import {
   History,
   RefreshCw,
   Save,
+  ShieldCheck,
   Trash2,
 } from 'lucide-react';
 import type { DataModuleContract } from '@/lib/contracts';
@@ -21,7 +22,10 @@ import type {
 } from '@/types/energyshift';
 import {
   formatCurrency,
+  formatElapsedMs,
+  formatIsoTimestamp,
   formatKwh,
+  formatPercent,
   getOptimalityMeta,
   triggerBrowserDownload,
 } from './uiHelpers';
@@ -34,6 +38,7 @@ export interface AcceptExportBarProps {
   acceptedHistory: AcceptedScheduleRecord[];
   isModifiedSinceAcceptance: boolean;
   hasUnsavedChanges: boolean;
+  hasAppliedCopilotChanges?: boolean;
   lastCalculatedMeta: {
     timestamp: string;
     elapsedMs: number;
@@ -45,18 +50,6 @@ export interface AcceptExportBarProps {
   onClearHistory: () => void;
 }
 
-function formatIsoTimestamp(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleString([], {
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  });
-}
-
 export function AcceptExportBar({
   scenario,
   result,
@@ -65,6 +58,7 @@ export function AcceptExportBar({
   acceptedHistory,
   isModifiedSinceAcceptance,
   hasUnsavedChanges,
+  hasAppliedCopilotChanges = false,
   lastCalculatedMeta,
   onRecalculate,
   onSaveLocally,
@@ -75,10 +69,26 @@ export function AcceptExportBar({
   const [confirmClear, setConfirmClear] = useState(false);
 
   const currency = scenario.machine.currencySymbol || '$';
-  const canAccept = result.feasible && result.proposed !== null;
+  const isScheduleFeasible =
+    result.feasible &&
+    result.optimalityStatus !== 'infeasible' &&
+    result.proposed !== null;
+  const canAccept = isScheduleFeasible;
+  const exportableAcceptedRecord =
+    isScheduleFeasible && !isModifiedSinceAcceptance
+      ? activeAcceptedRecord
+      : null;
+
+  const containerBorderClass = !isScheduleFeasible
+    ? 'border-rose-300 bg-rose-50/30'
+    : isModifiedSinceAcceptance
+      ? 'border-amber-400 bg-amber-50/40'
+      : activeAcceptedRecord
+        ? 'border-emerald-400 bg-emerald-50/40'
+        : 'border-slate-200 bg-white';
 
   const handleExportCsv = () => {
-    const csv = data.exportScheduleCsv(scenario, result, activeAcceptedRecord);
+    const csv = data.exportScheduleCsv(scenario, result, exportableAcceptedRecord);
     triggerBrowserDownload(
       `energyshift-schedule-${scenario.id}.csv`,
       csv,
@@ -87,7 +97,7 @@ export function AcceptExportBar({
   };
 
   const handleExportJson = () => {
-    const json = data.exportScheduleJson(scenario, result, activeAcceptedRecord);
+    const json = data.exportScheduleJson(scenario, result, exportableAcceptedRecord);
     triggerBrowserDownload(
       `energyshift-schedule-${scenario.id}.json`,
       json,
@@ -98,58 +108,78 @@ export function AcceptExportBar({
   return (
     <section
       aria-label="Schedule acceptance, export, and audit log"
-      className="rounded-xl border border-slate-200 bg-white shadow-xs"
+      className={`rounded-xl border shadow-xs ${containerBorderClass}`}
     >
       {/* Primary Action Bar */}
       <div className="flex flex-col gap-4 p-4 lg:flex-row lg:items-center lg:justify-between">
-        {/* Status Summary */}
-        <div className="space-y-1">
+        {/* Operational Acceptance Status Summary */}
+        <div className="space-y-1.5">
           <div className="flex flex-wrap items-center gap-2">
-            {!result.feasible ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-rose-300 bg-rose-50 px-2.5 py-0.5 text-xs font-semibold text-rose-800">
+            {!isScheduleFeasible ? (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-rose-400 bg-rose-100 px-2.5 py-0.5 text-xs font-bold text-rose-950">
                 <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
-                Infeasible — resolve conflicts before accepting
+                Infeasible — Resolve Conflicts Before Accepting
               </span>
             ) : isModifiedSinceAcceptance ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-xs font-semibold text-amber-900">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-400 bg-amber-100 px-2.5 py-0.5 text-xs font-bold text-amber-950">
                 <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
-                Modified since acceptance — recalculate &amp; re-accept
+                Modified Since Acceptance — Re-Acceptance Required
               </span>
             ) : activeAcceptedRecord ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold text-emerald-900">
-                <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                Accepted ({formatIsoTimestamp(activeAcceptedRecord.acceptedAt)})
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400 bg-emerald-100 px-2.5 py-0.5 text-xs font-bold text-emerald-950">
+                <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                Accepted Schedule ({formatIsoTimestamp(activeAcceptedRecord.acceptedAt)})
               </span>
             ) : (
-              <span className="inline-flex items-center rounded-full border border-slate-300 bg-slate-100 px-2.5 py-0.5 text-xs font-semibold text-slate-700">
-                Draft Schedule — Pending Acceptance
+              <span className="inline-flex items-center rounded-full border border-slate-300 bg-slate-100 px-2.5 py-0.5 text-xs font-bold text-slate-900">
+                Working Scenario — Pending Manual Acceptance
+              </span>
+            )}
+
+            {scenario.isSampleData ? (
+              <span className="rounded border border-amber-300 bg-amber-100 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-amber-950">
+                SAMPLE DATA
+              </span>
+            ) : (
+              <span className="rounded border border-sky-300 bg-sky-100 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-sky-950">
+                PLANT DATA
+              </span>
+            )}
+
+            {hasAppliedCopilotChanges && !activeAcceptedRecord && (
+              <span className="rounded border border-indigo-300 bg-indigo-100 px-2 py-0.5 text-[11px] font-semibold text-indigo-950">
+                Applied Copilot Edits (Unaccepted)
               </span>
             )}
 
             {hasUnsavedChanges && (
-              <span className="rounded bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-800">
+              <span className="rounded border border-sky-300 bg-sky-50 px-2 py-0.5 text-[11px] font-semibold text-sky-900">
                 Unsaved local edits
               </span>
             )}
           </div>
 
-          <div className="text-xs text-slate-500 tabular-nums">
+          <div className="space-y-0.5 text-xs text-slate-700 tabular-nums">
             {lastCalculatedMeta ? (
-              <span>
+              <div>
                 Last calculated at{' '}
-                <strong className="font-semibold text-slate-700">
+                <strong className="font-semibold text-slate-900">
                   {lastCalculatedMeta.timestamp}
                 </strong>{' '}
-                ({lastCalculatedMeta.elapsedMs.toFixed(2)} ms)
+                ({formatElapsedMs(lastCalculatedMeta.elapsedMs)})
                 {lastCalculatedMeta.recalculatedFlash && (
-                  <span className="ml-2 font-semibold text-emerald-700">
-                    · Recalculated in {lastCalculatedMeta.elapsedMs.toFixed(2)} ms
+                  <span className="ml-2 font-semibold text-emerald-800">
+                    · Recalculated in {formatElapsedMs(lastCalculatedMeta.elapsedMs)}
                   </span>
                 )}
-              </span>
+              </div>
             ) : (
-              <span>Calculating schedule...</span>
+              <div>Deterministic solver state ready.</div>
             )}
+
+            <div className="text-[11px] text-slate-600">
+              Manual supervisor approval and CSV/JSON export only — EnergyShift does not auto-dispatch to any live MES, SCADA, or PLC.
+            </div>
           </div>
         </div>
 
@@ -177,7 +207,7 @@ export function AcceptExportBar({
             type="button"
             onClick={onAcceptSchedule}
             disabled={!canAccept}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-emerald-800 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-600"
           >
             <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
             {isModifiedSinceAcceptance ? 'Re-Accept Schedule' : 'Accept Schedule'}
@@ -204,23 +234,24 @@ export function AcceptExportBar({
       </div>
 
       {/* Collapsible Accepted Schedules Log */}
-      <div className="border-t border-slate-200 bg-slate-50/70">
+      <div className="border-t border-slate-200 bg-slate-50/80">
         <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
           <button
             type="button"
             onClick={() => setIsLogExpanded((v) => !v)}
             aria-expanded={isLogExpanded}
+            aria-controls="accepted-schedules-log"
             className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 hover:text-slate-950"
           >
-            <History className="h-4 w-4 text-slate-600" aria-hidden="true" />
+            <History className="h-4 w-4 text-slate-700" aria-hidden="true" />
             <span>Accepted Schedules Log</span>
-            <span className="rounded-full bg-slate-200 px-2 py-0.5 text-[11px] font-semibold text-slate-800 tabular-nums">
+            <span className="rounded-full bg-slate-200 px-2 py-0.5 text-[11px] font-semibold text-slate-900 tabular-nums">
               {acceptedHistory.length}
             </span>
             {isLogExpanded ? (
-              <ChevronUp className="h-4 w-4 text-slate-500" aria-hidden="true" />
+              <ChevronUp className="h-4 w-4 text-slate-600" aria-hidden="true" />
             ) : (
-              <ChevronDown className="h-4 w-4 text-slate-500" aria-hidden="true" />
+              <ChevronDown className="h-4 w-4 text-slate-600" aria-hidden="true" />
             )}
           </button>
 
@@ -230,14 +261,14 @@ export function AcceptExportBar({
                 <button
                   type="button"
                   onClick={() => setConfirmClear(true)}
-                  className="inline-flex items-center gap-1 rounded border border-rose-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-50"
+                  className="inline-flex items-center gap-1 rounded border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-rose-800 hover:bg-rose-50"
                 >
                   <Trash2 className="h-3 w-3" aria-hidden="true" />
                   Clear History
                 </button>
               ) : (
                 <div className="flex items-center gap-1.5">
-                  <span className="text-[11px] font-medium text-rose-800">
+                  <span className="text-[11px] font-medium text-rose-900">
                     Delete all {acceptedHistory.length} records?
                   </span>
                   <button
@@ -246,14 +277,14 @@ export function AcceptExportBar({
                       onClearHistory();
                       setConfirmClear(false);
                     }}
-                    className="rounded bg-rose-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-rose-700"
+                    className="rounded bg-rose-700 px-2 py-1 text-[11px] font-semibold text-white hover:bg-rose-800"
                   >
                     Confirm Clear
                   </button>
                   <button
                     type="button"
                     onClick={() => setConfirmClear(false)}
-                    className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+                    className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold text-slate-800 hover:bg-slate-100"
                   >
                     Cancel
                   </button>
@@ -264,9 +295,9 @@ export function AcceptExportBar({
         </div>
 
         {isLogExpanded && (
-          <div className="border-t border-slate-200 bg-white">
+          <div id="accepted-schedules-log" className="border-t border-slate-200 bg-white">
             {acceptedHistory.length === 0 ? (
-              <div className="px-4 py-6 text-center text-xs text-slate-500">
+              <div className="px-4 py-6 text-center text-xs text-slate-600">
                 No accepted schedules logged yet. Click{' '}
                 <strong>Accept Schedule</strong> above to create a persistent
                 audit entry.
@@ -275,7 +306,7 @@ export function AcceptExportBar({
               <div className="overflow-x-auto">
                 <table className="w-full border-collapse text-left text-xs">
                   <thead>
-                    <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                    <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-700">
                       <th className="px-4 py-2">Accepted At</th>
                       <th className="px-4 py-2">Scenario</th>
                       <th className="px-4 py-2">Status</th>
@@ -290,16 +321,16 @@ export function AcceptExportBar({
                       const optMeta = getOptimalityMeta(record.optimalityStatus);
                       return (
                         <tr key={record.acceptanceId} className="hover:bg-slate-50">
-                          <td className="px-4 py-2.5 text-slate-700">
+                          <td className="px-4 py-2.5 text-slate-800">
                             {formatIsoTimestamp(record.acceptedAt)}
                           </td>
                           <td className="px-4 py-2.5">
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="font-semibold text-slate-900">
+                              <span className="font-semibold text-slate-950">
                                 {record.scenarioName}
                               </span>
                               {record.isSampleData && (
-                                <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
+                                <span className="rounded border border-amber-300 bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-950">
                                   SAMPLE
                                 </span>
                               )}
@@ -312,17 +343,17 @@ export function AcceptExportBar({
                               {optMeta.badgeText}
                             </span>
                           </td>
-                          <td className="px-4 py-2.5 text-right text-slate-700">
+                          <td className="px-4 py-2.5 text-right text-slate-800">
                             {formatCurrency(record.baselineCost, currency)}
                           </td>
-                          <td className="px-4 py-2.5 text-right font-semibold text-slate-900">
+                          <td className="px-4 py-2.5 text-right font-semibold text-slate-950">
                             {formatCurrency(record.acceptedCost, currency)}
                           </td>
-                          <td className="px-4 py-2.5 text-right font-semibold text-emerald-700">
+                          <td className="px-4 py-2.5 text-right font-semibold text-emerald-800">
                             {formatCurrency(record.costSavings, currency)} (
-                            {record.costSavingsPct.toFixed(1)}%)
+                            {formatPercent(record.costSavingsPct)})
                           </td>
-                          <td className="px-4 py-2.5 text-right text-slate-700">
+                          <td className="px-4 py-2.5 text-right text-slate-800">
                             {formatKwh(record.totalEnergyKwh)} kWh ·{' '}
                             {record.onTimeJobs}/{record.totalJobs}
                           </td>

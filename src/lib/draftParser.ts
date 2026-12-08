@@ -102,23 +102,108 @@ export function sanitizeJobDraft(
   return { draft, warnings };
 }
 
+export interface DraftMachineTiming {
+  slotMinutes?: number;
+  startHourOfDay?: number;
+}
+
+function resolveDraftSlotFromClockOrSlot(
+  isExplicitSlot: boolean,
+  hourOrSlot: number,
+  minute: number,
+  meridiem: string | undefined,
+  horizonSlots: number,
+  timing: DraftMachineTiming,
+  boundary: 'start' | 'end',
+  warnings: string[]
+): number {
+  const slotMinutes =
+    typeof timing.slotMinutes === 'number' &&
+    Number.isFinite(timing.slotMinutes) &&
+    timing.slotMinutes > 0
+      ? timing.slotMinutes
+      : 60;
+  const startMinutes = Math.round(
+    (typeof timing.startHourOfDay === 'number' &&
+    Number.isFinite(timing.startHourOfDay)
+      ? timing.startHourOfDay
+      : 0) * 60
+  );
+
+  if (isExplicitSlot) {
+    return hourOrSlot;
+  }
+
+  let hour = hourOrSlot;
+  if (meridiem) {
+    const lower = meridiem.toLowerCase();
+    if (hour >= 1 && hour <= 12) {
+      hour = lower === 'am' ? (hour === 12 ? 0 : hour) : hour === 12 ? 12 : hour + 12;
+    }
+  }
+
+  const clampedMinute = minute >= 0 && minute < 60 ? minute : 0;
+  let offsetMinutes = hour * 60 + clampedMinute - startMinutes;
+  if (
+    (offsetMinutes < 0 || (boundary === 'end' && offsetMinutes === 0)) &&
+    startMinutes > 0 &&
+    hour >= 0 &&
+    hour < 24
+  ) {
+    const wrapped = offsetMinutes + 1440;
+    const wrappedSlot = wrapped / slotMinutes;
+    if (
+      wrapped >= 0 &&
+      (boundary === 'end' ? wrappedSlot <= horizonSlots : wrappedSlot < horizonSlots)
+    ) {
+      offsetMinutes = wrapped;
+    }
+  }
+
+  if (offsetMinutes < 0) {
+    return 0;
+  }
+
+  const exactSlot = offsetMinutes / slotMinutes;
+  const roundedSlot = Math.round(exactSlot);
+  if (Math.abs(exactSlot - roundedSlot) > 1e-6) {
+    warnings.push(
+      `Time expression ${String(hour).padStart(2, '0')}:${String(clampedMinute).padStart(2, '0')} does not align cleanly to ${slotMinutes}-minute slots; rounded to slot ${roundedSlot}.`
+    );
+  }
+  return roundedSlot;
+}
+
 /**
  * Deterministic rule-based natural-language parser used when Gemini is not configured
  * or fails, guaranteeing the draft assistant works offline without API dependencies.
  */
 export function parseDraftJobDeterministic(
   prompt: string,
-  horizonSlots: number
+  horizonSlots: number,
+  timing: DraftMachineTiming = {}
 ): ParsedDraftResult {
   const cleanPrompt = prompt.trim();
   const warnings: string[] = [];
+  const slotMinutes =
+    typeof timing.slotMinutes === 'number' &&
+    Number.isFinite(timing.slotMinutes) &&
+    timing.slotMinutes > 0
+      ? timing.slotMinutes
+      : 60;
 
   // Duration: e.g. "3-slot", "3 slots", "2 hours", "4h"
   const durationMatch = cleanPrompt.match(
-    /(\d+)\s*(?:-|\s)?(?:slots?|hours?|hrs?|h)\b/i
+    /(\d+)\s*(?:-|\s)?(slots?|hours?|hrs?|h)\b/i
   );
-  const duration = durationMatch ? Number.parseInt(durationMatch[1], 10) : 2;
-  if (!durationMatch) {
+  let duration = 2;
+  if (durationMatch) {
+    const count = Number.parseInt(durationMatch[1], 10);
+    const unit = durationMatch[2].toLowerCase();
+    duration = unit.startsWith('slot')
+      ? count
+      : Math.max(1, Math.round((count * 60) / slotMinutes));
+  } else {
     warnings.push('Duration was not explicitly detected; defaulted to 2 slots.');
   }
 
@@ -135,23 +220,41 @@ export function parseDraftJobDeterministic(
 
   // Earliest start: e.g. "earliest 10:00", "available from slot 4", "cannot start before 06:00"
   const earliestMatch = cleanPrompt.match(
-    /(?:earliest(?:\s*start)?|available\s*from|start\s*(?:at|from|after)|ready\s*(?:at|by)?|cannot\s*start\s*before|not\s*before|after)\s*(?:slot\s*)?(\d{1,2})(?::(\d{2}))?/i
+    /(?:earliest(?:\s*start)?|available\s*from|start\s*(?:at|from|after)|ready\s*(?:at|by)?|cannot\s*start\s*before|not\s*before|after)\s*(slot\s*)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i
   );
   const earliestStart = earliestMatch
-    ? Number.parseInt(earliestMatch[1], 10)
+    ? resolveDraftSlotFromClockOrSlot(
+        Boolean(earliestMatch[1]),
+        Number.parseInt(earliestMatch[2], 10),
+        earliestMatch[3] ? Number.parseInt(earliestMatch[3], 10) : 0,
+        earliestMatch[4],
+        horizonSlots,
+        timing,
+        'start',
+        warnings
+      )
     : 5;
   if (!earliestMatch) {
     warnings.push(
-      'Earliest start was not explicitly detected; defaulted to slot 5 (05:00).'
+      'Earliest start was not explicitly detected; defaulted to slot 5.'
     );
   }
 
   // Due time: e.g. "due by 22:00", "due slot 18", "finish before 23:00"
   const dueMatch = cleanPrompt.match(
-    /(?:due(?:\s*(?:by|at|before))?|finish(?:\s*(?:by|before))?|deadline(?:\s*(?:at|by))?|complete\s*(?:by|before))\s*(?:slot\s*)?(\d{1,2})(?::(\d{2}))?/i
+    /(?:due(?:\s*(?:by|at|before))?|finish(?:\s*(?:by|before))?|deadline(?:\s*(?:at|by))?|complete\s*(?:by|before))\s*(slot\s*)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i
   );
   const dueTime = dueMatch
-    ? Number.parseInt(dueMatch[1], 10)
+    ? resolveDraftSlotFromClockOrSlot(
+        Boolean(dueMatch[1]),
+        Number.parseInt(dueMatch[2], 10),
+        dueMatch[3] ? Number.parseInt(dueMatch[3], 10) : 0,
+        dueMatch[4],
+        horizonSlots,
+        timing,
+        'end',
+        warnings
+      )
     : Math.min(horizonSlots, Math.max(earliestStart + duration + 4, 22));
   if (!dueMatch) {
     warnings.push(
@@ -173,11 +276,11 @@ export function parseDraftJobDeterministic(
       ' '
     )
     .replace(
-      /(?:earliest(?:\s*start)?|available\s*from|start\s*(?:at|from|after)|ready\s*(?:at|by)?|cannot\s*start\s*before|not\s*before)\s*(?:slot\s*)?\d{1,2}(?::\d{2})?/gi,
+      /(?:earliest(?:\s*start)?|available\s*from|start\s*(?:at|from|after)|ready\s*(?:at|by)?|cannot\s*start\s*before|not\s*before)\s*(?:slot\s*)?\d{1,2}(?::\d{2})?(?:\s*(?:am|pm))?/gi,
       ' '
     )
     .replace(
-      /(?:due(?:\s*(?:by|at|before))?|finish(?:\s*(?:by|before))?|deadline(?:\s*(?:at|by))?|complete\s*(?:by|before))\s*(?:slot\s*)?\d{1,2}(?::\d{2})?/gi,
+      /(?:due(?:\s*(?:by|at|before))?|finish(?:\s*(?:by|before))?|deadline(?:\s*(?:at|by))?|complete\s*(?:by|before))\s*(?:slot\s*)?\d{1,2}(?::\d{2})?(?:\s*(?:am|pm))?/gi,
       ' '
     )
     .replace(/\b(?:add|create|schedule|a|an|the|job|run|at|by|for|before|after)\b/gi, ' ')
@@ -210,10 +313,207 @@ export function parseDraftJobDeterministic(
     horizonSlots
   );
 
+  if (
+    (sanitized.draft.locked || sanitized.draft.started) &&
+    sanitized.draft.fixedStartSlot !== null
+  ) {
+    const maxStart = Math.max(
+      sanitized.draft.earliestStart,
+      sanitized.draft.dueTime - sanitized.draft.duration
+    );
+    if (
+      sanitized.draft.fixedStartSlot < sanitized.draft.earliestStart ||
+      sanitized.draft.fixedStartSlot > maxStart
+    ) {
+      sanitized.draft = {
+        ...sanitized.draft,
+        fixedStartSlot: sanitized.draft.earliestStart,
+      };
+    }
+  }
+
   return {
     draft: sanitized.draft,
     reasoning:
       'Extracted duration, kWh/slot, release, and deadline parameters with the deterministic non-AI parser. Review fields before adding.',
     warnings: [...warnings, ...sanitized.warnings],
+  };
+}
+
+export type ModelJobDraftValidationResult =
+  | {
+      ok: true;
+      draft: JobInput;
+      reasoning: string | null;
+      warnings: string[];
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
+/**
+ * Strictly validates Gemini JSON job draft output without silently coercing invalid
+ * numbers or out-of-horizon windows into fabricated job parameters.
+ */
+export function validateModelJobDraft(
+  outputText: string,
+  horizonSlots: number
+): ModelJobDraftValidationResult {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(outputText);
+  } catch {
+    return {
+      ok: false,
+      error:
+        'Malformed model output: Gemini did not return valid JSON matching the job draft schema.',
+    };
+  }
+
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {
+      ok: false,
+      error: 'Malformed model output: expected a JSON object.',
+    };
+  }
+
+  const raw: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(parsed)) {
+    raw[k] = v;
+  }
+
+  const id = typeof raw.id === 'string' ? raw.id.trim().slice(0, 24) : '';
+  const name = typeof raw.name === 'string' ? raw.name.trim().slice(0, 80) : '';
+  if (!id || !name) {
+    return {
+      ok: false,
+      error: 'Malformed model output: job id and name must be non-empty strings.',
+    };
+  }
+
+  const duration = raw.duration;
+  const energyPerSlot = raw.energyPerSlot;
+  const earliestStart = raw.earliestStart;
+  const dueTime = raw.dueTime;
+
+  if (
+    typeof duration !== 'number' ||
+    !Number.isInteger(duration) ||
+    typeof energyPerSlot !== 'number' ||
+    !Number.isFinite(energyPerSlot) ||
+    typeof earliestStart !== 'number' ||
+    !Number.isInteger(earliestStart) ||
+    typeof dueTime !== 'number' ||
+    !Number.isInteger(dueTime)
+  ) {
+    return {
+      ok: false,
+      error:
+        'Malformed model output: duration, earliestStart, dueTime must be integers and energyPerSlot must be a finite number.',
+    };
+  }
+
+  if (duration < 1 || duration > horizonSlots) {
+    return {
+      ok: false,
+      error: `Model draft duration ${duration} is outside the valid range 1..${horizonSlots}.`,
+    };
+  }
+
+  if (energyPerSlot <= 0 || energyPerSlot > 10_000) {
+    return {
+      ok: false,
+      error: `Model draft energyPerSlot (${energyPerSlot}) must be > 0 and <= 10,000 kWh/slot.`,
+    };
+  }
+
+  if (earliestStart < 0 || earliestStart >= horizonSlots) {
+    return {
+      ok: false,
+      error: `Model draft earliestStart (${earliestStart}) is outside the ${horizonSlots}-slot horizon (0..${horizonSlots - 1}).`,
+    };
+  }
+
+  if (dueTime <= earliestStart || dueTime > horizonSlots || dueTime - earliestStart < duration) {
+    return {
+      ok: false,
+      error: `Model draft window [${earliestStart}, ${dueTime}) cannot fit a ${duration}-slot job within the ${horizonSlots}-slot horizon.`,
+    };
+  }
+
+  if (raw.locked !== undefined && typeof raw.locked !== 'boolean') {
+    return {
+      ok: false,
+      error: 'Malformed model output: locked must be a boolean.',
+    };
+  }
+  if (raw.started !== undefined && typeof raw.started !== 'boolean') {
+    return {
+      ok: false,
+      error: 'Malformed model output: started must be a boolean.',
+    };
+  }
+
+  if (
+    raw.fixedStartSlot !== undefined &&
+    raw.fixedStartSlot !== null &&
+    (typeof raw.fixedStartSlot !== 'number' || !Number.isInteger(raw.fixedStartSlot))
+  ) {
+    return {
+      ok: false,
+      error: 'Malformed model output: fixedStartSlot must be an integer or null.',
+    };
+  }
+
+  const started = raw.started === true;
+  const locked = started || raw.locked === true;
+  let fixedStartSlot: number | null = null;
+  if (locked) {
+    fixedStartSlot =
+      typeof raw.fixedStartSlot === 'number' ? raw.fixedStartSlot : earliestStart;
+    if (
+      fixedStartSlot < earliestStart ||
+      fixedStartSlot + duration > dueTime
+    ) {
+      return {
+        ok: false,
+        error: `Model draft fixedStartSlot (${fixedStartSlot}) with duration ${duration} falls outside [${earliestStart}, ${dueTime}).`,
+      };
+    }
+  } else if (typeof raw.fixedStartSlot === 'number') {
+    return {
+      ok: false,
+      error:
+        'Malformed model output: unlocked job must not specify a non-null fixedStartSlot.',
+    };
+  }
+
+  const notes =
+    typeof raw.notes === 'string' && raw.notes.trim().length > 0
+      ? raw.notes.trim().slice(0, 160)
+      : 'Drafted via Gemini structured assistant';
+
+  const reasoning =
+    typeof raw.reasoning === 'string' && raw.reasoning.trim().length > 0
+      ? raw.reasoning.trim()
+      : null;
+
+  return {
+    ok: true,
+    draft: {
+      id,
+      name,
+      duration,
+      energyPerSlot: Math.round(energyPerSlot * 100) / 100,
+      earliestStart,
+      dueTime,
+      locked,
+      started,
+      fixedStartSlot,
+      notes,
+    },
+    reasoning,
+    warnings: [],
   };
 }

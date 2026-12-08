@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -15,6 +15,13 @@ import type {
   ScenarioData,
   ValidationIssue,
 } from '@/types/energyshift';
+import {
+  formatAiSourceLabel,
+  formatSafeSlotTime,
+  generateUniqueJobId,
+  parseDraftJobResponse,
+} from './uiHelpers';
+import { useDialogFocusTrap } from './useDialogFocusTrap';
 
 export interface DraftJobModalProps {
   isOpen: boolean;
@@ -43,14 +50,9 @@ export function DraftJobModal({
   const [apiResponse, setApiResponse] = useState<DraftJobResponse | null>(null);
   const [draft, setDraft] = useState<JobInput | null>(null);
 
-  useEffect(() => {
-    if (!isOpen) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose]);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const promptRef = useRef<HTMLTextAreaElement | null>(null);
+  useDialogFocusTrap(isOpen, dialogRef, onClose, promptRef);
 
   const horizon = scenario.machine.horizonSlots;
 
@@ -80,11 +82,7 @@ export function DraftJobModal({
     if (candidateId && !existing.has(candidateId.trim().toLowerCase())) {
       return candidateId;
     }
-    for (let i = scenario.jobs.length + 1; i < scenario.jobs.length + 200; i += 1) {
-      const next = `DRAFT-${String(i).padStart(2, '0')}`;
-      if (!existing.has(next.toLowerCase())) return next;
-    }
-    return `DRAFT-${Date.now().toString().slice(-4)}`;
+    return generateUniqueJobId(scenario.jobs, 'DRAFT');
   };
 
   const handleGenerateDraft = async (e: React.FormEvent) => {
@@ -100,15 +98,18 @@ export function DraftJobModal({
         body: JSON.stringify({
           prompt: prompt.trim(),
           horizonSlots: horizon,
+          slotMinutes: scenario.machine.slotMinutes,
+          startHourOfDay: scenario.machine.startHourOfDay,
         }),
       });
 
-      const payload = (await res.json()) as DraftJobResponse;
+      const rawJson: unknown = await res.json();
+      const payload = parseDraftJobResponse(rawJson);
       setApiResponse(payload);
 
-      if (!res.ok || !payload.ok || !payload.draft) {
+      if (!payload || !res.ok || !payload.ok || !payload.draft) {
         setApiError(
-          payload.error ?? `Request failed with status ${res.status}.`
+          payload?.error ?? `Request failed with status ${res.status}.`
         );
         setDraft(null);
       } else {
@@ -149,16 +150,19 @@ export function DraftJobModal({
       onClick={onClose}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby="draft-job-modal-title"
+        aria-describedby="draft-job-modal-desc"
         onClick={(e) => e.stopPropagation()}
         className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl"
       >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
           <div className="flex items-center gap-2">
-            <Sparkles className="h-5 w-5 text-sky-600" aria-hidden="true" />
+            <Sparkles className="h-5 w-5 shrink-0 text-sky-700" aria-hidden="true" />
             <div>
               <h2
                 id="draft-job-modal-title"
@@ -166,7 +170,7 @@ export function DraftJobModal({
               >
                 AI Draft Job (Optional Supervisor Intake)
               </h2>
-              <p className="text-xs text-slate-500">
+              <p id="draft-job-modal-desc" className="text-xs text-slate-600">
                 Convert a plain-English production note into a validated job
                 draft. Requires explicit review before adding.
               </p>
@@ -176,7 +180,7 @@ export function DraftJobModal({
             type="button"
             onClick={onClose}
             aria-label="Close draft job modal"
-            className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+            className="rounded-lg p-1.5 text-slate-600 hover:bg-slate-100 hover:text-slate-900"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -193,17 +197,18 @@ export function DraftJobModal({
                 Supervisor Job Description
               </label>
               <textarea
+                ref={promptRef}
                 id="draft-job-prompt"
                 rows={3}
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
                 placeholder="3-slot heat treat job, 65 kWh per slot, earliest 10:00, due by 22:00"
-                className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white p-3 text-xs text-slate-900 focus:border-sky-500 focus:outline-none"
+                className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white p-3 text-xs text-slate-900 focus:border-sky-600 focus:ring-2 focus:ring-sky-600/20"
               />
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[11px] font-medium text-slate-500">
+              <span className="text-[11px] font-medium text-slate-600">
                 Examples:
               </span>
               {EXAMPLE_PROMPTS.map((example, idx) => (
@@ -211,7 +216,7 @@ export function DraftJobModal({
                   key={`example-${idx}`}
                   type="button"
                   onClick={() => setPrompt(example)}
-                  className="rounded border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-100"
+                  className="rounded border border-slate-300 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-800 hover:bg-slate-100"
                 >
                   Example {idx + 1}
                 </button>
@@ -222,7 +227,7 @@ export function DraftJobModal({
               <button
                 type="submit"
                 disabled={isLoading || !prompt.trim()}
-                className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300"
+                className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-600"
               >
                 {isLoading ? (
                   <>
@@ -240,7 +245,10 @@ export function DraftJobModal({
           </form>
 
           {apiError && (
-            <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-900">
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-rose-300 bg-rose-50 p-3 text-xs text-rose-950"
+            >
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
               <span>{apiError}</span>
             </div>
@@ -248,32 +256,40 @@ export function DraftJobModal({
 
           {/* Editable Draft Review Panel */}
           {draft && apiResponse && (
-            <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+            <div
+              role="region"
+              aria-label="Draft job review fields"
+              className="space-y-3 rounded-xl border border-slate-300 bg-slate-50/70 p-4"
+            >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-slate-900">
-                  Review &amp; Edit Draft Fields
+                  Review &amp; Edit Draft Fields (Not Yet Added)
                 </span>
                 <span
                   className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
                     apiResponse.source === 'gemini'
-                      ? 'border-sky-300 bg-sky-100 text-sky-900'
-                      : 'border-amber-300 bg-amber-100 text-amber-900'
+                      ? 'border-sky-300 bg-sky-100 text-sky-950'
+                      : 'border-amber-400 bg-amber-100 text-amber-950'
                   }`}
                 >
                   {apiResponse.source === 'gemini'
-                    ? apiResponse.modelUsed === 'gemini-3.5-flash-lite'
-                      ? 'Gemini 3.5 Flash-Lite'
-                      : apiResponse.modelUsed || 'Gemini 4 Hydrogen'
+                    ? formatAiSourceLabel(apiResponse.source, apiResponse.modelUsed)
                     : 'Deterministic Fallback Parser'}
                 </span>
               </div>
 
+              {apiResponse.source === 'deterministic-fallback' && (
+                <div className="rounded border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950">
+                  <strong>Deterministic Fallback Mode:</strong> Gemini AI was unavailable or bypassed, so the built-in rule parser extracted these draft fields. Verify duration, kWh, and window bounds before adding.
+                </div>
+              )}
+
               {apiResponse.reasoning && (
-                <p className="text-xs text-slate-600">{apiResponse.reasoning}</p>
+                <p className="text-xs text-slate-700">{apiResponse.reasoning}</p>
               )}
 
               {apiResponse.warnings && apiResponse.warnings.length > 0 && (
-                <div className="rounded border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                <div className="rounded border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950">
                   {apiResponse.warnings.map((w, i) => (
                     <div key={`draft-warn-${i}`}>• {w}</div>
                   ))}
@@ -284,7 +300,7 @@ export function DraftJobModal({
                 <div>
                   <label
                     htmlFor="draft-field-id"
-                    className="block text-[11px] font-medium text-slate-700"
+                    className="block text-[11px] font-medium text-slate-800"
                   >
                     Job ID
                   </label>
@@ -300,7 +316,7 @@ export function DraftJobModal({
                 <div className="col-span-2">
                   <label
                     htmlFor="draft-field-name"
-                    className="block text-[11px] font-medium text-slate-700"
+                    className="block text-[11px] font-medium text-slate-800"
                   >
                     Operation Name
                   </label>
@@ -316,7 +332,7 @@ export function DraftJobModal({
                 <div>
                   <label
                     htmlFor="draft-field-duration"
-                    className="block text-[11px] font-medium text-slate-700"
+                    className="block text-[11px] font-medium text-slate-800"
                   >
                     Duration (slots)
                   </label>
@@ -339,7 +355,7 @@ export function DraftJobModal({
                 <div>
                   <label
                     htmlFor="draft-field-kwh"
-                    className="block text-[11px] font-medium text-slate-700"
+                    className="block text-[11px] font-medium text-slate-800"
                   >
                     Energy / Slot (kWh)
                   </label>
@@ -362,9 +378,9 @@ export function DraftJobModal({
                 <div>
                   <label
                     htmlFor="draft-field-earliest"
-                    className="block text-[11px] font-medium text-slate-700"
+                    className="block text-[11px] font-medium text-slate-800"
                   >
-                    Earliest ({scheduler.formatSlotTime(Math.max(0, Math.min(horizon, draft.earliestStart)), scenario.machine)})
+                    Earliest ({formatSafeSlotTime(draft.earliestStart, scenario.machine, scheduler)})
                   </label>
                   <input
                     id="draft-field-earliest"
@@ -385,9 +401,9 @@ export function DraftJobModal({
                 <div>
                   <label
                     htmlFor="draft-field-due"
-                    className="block text-[11px] font-medium text-slate-700"
+                    className="block text-[11px] font-medium text-slate-800"
                   >
-                    Due By ({scheduler.formatSlotTime(Math.max(0, Math.min(horizon, draft.dueTime)), scenario.machine)})
+                    Due By ({formatSafeSlotTime(draft.dueTime, scenario.machine, scheduler)})
                   </label>
                   <input
                     id="draft-field-due"
@@ -410,8 +426,8 @@ export function DraftJobModal({
               <div
                 className={`rounded-md border px-3 py-2 text-xs ${
                   draftIssues.length === 0
-                    ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
-                    : 'border-rose-200 bg-rose-50 text-rose-900'
+                    ? 'border-emerald-300 bg-emerald-50 text-emerald-950'
+                    : 'border-rose-300 bg-rose-50 text-rose-950'
                 }`}
               >
                 {draftIssues.length === 0 ? (
@@ -439,7 +455,7 @@ export function DraftJobModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+            className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100"
           >
             Cancel
           </button>
@@ -447,7 +463,7 @@ export function DraftJobModal({
             type="button"
             onClick={handleConfirmAdd}
             disabled={!draft || draftIssues.length > 0}
-            className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300"
+            className="rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white transition hover:bg-emerald-800 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-600"
           >
             Confirm &amp; Add Job
           </button>

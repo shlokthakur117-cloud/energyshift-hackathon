@@ -80,7 +80,7 @@ export function ExplanationPanel({
               {optimalityMeta.shortLabel}
             </span>
           </div>
-          <p className="mt-0.5 text-xs text-slate-500">
+          <p className="mt-0.5 text-xs text-slate-600">
             Exact slot transitions and tariff cost deltas computed directly from
             solver placements.
           </p>
@@ -116,18 +116,23 @@ export function ExplanationPanel({
       )}
 
       {/* Filter Bar */}
-      <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200 px-4 py-2.5">
-        <span className="mr-1 inline-flex items-center gap-1 text-xs font-medium text-slate-500">
+      <div
+        role="group"
+        aria-label="Filter job explanations by move category"
+        className="flex flex-wrap items-center gap-1.5 border-b border-slate-200 px-4 py-2.5"
+      >
+        <span className="mr-1 inline-flex items-center gap-1 text-xs font-medium text-slate-700">
           <Filter className="h-3.5 w-3.5" aria-hidden="true" />
           Filter:
         </span>
         <button
           type="button"
           onClick={() => setCategoryFilter('all')}
+          aria-pressed={categoryFilter === 'all'}
           className={`rounded-md border px-2.5 py-1 text-xs font-medium transition ${
             categoryFilter === 'all'
               ? 'border-slate-900 bg-slate-900 text-white'
-              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
           }`}
         >
           All ({explanations.jobMoves.length})
@@ -143,10 +148,11 @@ export function ExplanationPanel({
               key={cat}
               type="button"
               onClick={() => setCategoryFilter(cat)}
+              aria-pressed={active}
               className={`rounded-md border px-2.5 py-1 text-xs font-medium transition ${
                 active
                   ? 'border-slate-900 bg-slate-900 text-white'
-                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                  : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
               }`}
             >
               {meta.label} ({count})
@@ -165,6 +171,16 @@ export function ExplanationPanel({
               ? move.proposedCost - move.baselineCost
               : move.costDelta;
 
+          const proposedRange = scheduler.formatSlotRange(
+            move.proposedStartSlot,
+            move.proposedEndSlot,
+            machine
+          );
+          const cardAriaLabel = `Inspect ${move.jobId} ${move.jobName}, ${catMeta.label}, proposed ${proposedRange}, cost ${formatCurrency(
+            move.proposedCost,
+            currency
+          )}, delta ${formatSignedCurrency(costDiff, currency)}`;
+
           return (
             <article
               key={move.jobId}
@@ -178,10 +194,11 @@ export function ExplanationPanel({
               tabIndex={0}
               role="button"
               aria-pressed={isSelected}
-              className={`flex cursor-pointer flex-col justify-between rounded-lg border p-3.5 text-left transition outline-none focus-visible:ring-2 focus-visible:ring-sky-600 ${
+              aria-label={cardAriaLabel}
+              className={`flex cursor-pointer flex-col justify-between rounded-lg border p-3.5 text-left transition focus-visible:ring-2 focus-visible:ring-sky-600 ${
                 isSelected
-                  ? 'border-sky-500 bg-sky-50/40 ring-2 ring-sky-500/30'
-                  : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/60'
+                  ? 'border-sky-600 bg-sky-50/50 ring-2 ring-sky-600/30'
+                  : 'border-slate-200 bg-white hover:border-slate-400 hover:bg-slate-50/60'
               }`}
             >
               <div>
@@ -211,13 +228,13 @@ export function ExplanationPanel({
 
               <div className="mt-3 space-y-1.5 border-t border-slate-100 pt-2.5 text-xs tabular-nums">
                 {/* Slot Range Comparison */}
-                <div className="flex flex-wrap items-center justify-between gap-2 text-slate-700">
-                  <span className="text-slate-500">Schedule:</span>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-slate-800">
+                  <span className="text-slate-600">Schedule:</span>
                   <div className="flex items-center gap-1.5 font-medium">
                     {move.baselineStartSlot !== null &&
                     move.baselineEndSlot !== null ? (
                       <>
-                        <span className="text-slate-600">
+                        <span className="text-slate-700">
                           {scheduler.formatSlotRange(
                             move.baselineStartSlot,
                             move.baselineEndSlot,
@@ -225,20 +242,16 @@ export function ExplanationPanel({
                           )}
                         </span>
                         <ArrowRight
-                          className="h-3 w-3 text-slate-400"
+                          className="h-3 w-3 text-slate-500"
                           aria-hidden="true"
                         />
                       </>
                     ) : null}
-                    <span className="font-semibold text-slate-900">
-                      {scheduler.formatSlotRange(
-                        move.proposedStartSlot,
-                        move.proposedEndSlot,
-                        machine
-                      )}
+                    <span className="font-semibold text-slate-950">
+                      {proposedRange}
                     </span>
                     {move.slotShift !== 0 && (
-                      <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-900">
+                      <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-950">
                         {formatShiftBadge(move.slotShift, machine)}
                       </span>
                     )}
@@ -247,29 +260,29 @@ export function ExplanationPanel({
 
                 {/* Cost Delta Comparison */}
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-slate-500">Cost impact:</span>
+                  <span className="text-slate-600">Cost impact:</span>
                   <div className="flex items-center gap-1.5 font-medium">
                     {move.baselineCost !== null && (
                       <>
-                        <span className="text-slate-600">
+                        <span className="text-slate-700">
                           {formatCurrency(move.baselineCost, currency)}
                         </span>
                         <ArrowRight
-                          className="h-3 w-3 text-slate-400"
+                          className="h-3 w-3 text-slate-500"
                           aria-hidden="true"
                         />
                       </>
                     )}
-                    <span className="font-semibold text-slate-900">
+                    <span className="font-semibold text-slate-950">
                       {formatCurrency(move.proposedCost, currency)}
                     </span>
                     <span
                       className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
                         costDiff < -0.005
-                          ? 'bg-emerald-100 text-emerald-800'
+                          ? 'bg-emerald-100 text-emerald-950'
                           : costDiff > 0.005
-                            ? 'bg-amber-100 text-amber-900'
-                            : 'bg-slate-100 text-slate-600'
+                            ? 'bg-amber-100 text-amber-950'
+                            : 'bg-slate-100 text-slate-700'
                       }`}
                     >
                       {formatSignedCurrency(costDiff, currency)}
@@ -282,7 +295,7 @@ export function ExplanationPanel({
         })}
 
         {visibleMoves.length === 0 && (
-          <div className="col-span-full py-6 text-center text-xs text-slate-500">
+          <div className="col-span-full py-6 text-center text-xs text-slate-600">
             No jobs match the selected explanation category.
           </div>
         )}

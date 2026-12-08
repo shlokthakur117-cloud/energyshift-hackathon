@@ -19,6 +19,7 @@ export interface BaselineComputationResult {
   rawTotalCost: number;
   usedFallbackSolver: boolean;
   budgetExhausted: boolean;
+  timeExhausted: boolean;
   nodesExplored: number;
 }
 
@@ -175,12 +176,13 @@ export function buildSchedulePlan(
 export function computeBaseline(
   scenario: ScenarioData,
   precomputedAvailableMask?: boolean[],
-  options?: { nodeBudget?: number }
+  options?: { nodeBudget?: number; deadlineMs?: number }
 ): BaselineComputationResult {
   const availableMask =
     precomputedAvailableMask ?? getAvailableSlotMask(scenario.machine);
   const horizonSlots = scenario.machine.horizonSlots;
   const nodeBudget = options?.nodeBudget ?? 500_000;
+  const deadlineMs = options?.deadlineMs;
 
   const fixedAssignment = new Map<string, number>();
   const freeMask = [...availableMask];
@@ -203,6 +205,7 @@ export function computeBaseline(
           rawTotalCost: Infinity,
           usedFallbackSolver: false,
           budgetExhausted: false,
+          timeExhausted: false,
           nodesExplored: 0,
         };
       }
@@ -215,6 +218,7 @@ export function computeBaseline(
             rawTotalCost: Infinity,
             usedFallbackSolver: false,
             budgetExhausted: false,
+            timeExhausted: false,
             nodesExplored: 0,
           };
         }
@@ -273,12 +277,19 @@ export function computeBaseline(
       rawTotalCost,
       usedFallbackSolver: false,
       budgetExhausted: false,
+      timeExhausted: false,
       nodesExplored: 0,
     };
   }
 
   // Greedy EDD failed; check whether ANY feasible schedule exists via exact feasibility B&B
-  const fallback = solveFeasibilityBnB(orderedFlex, freeMask, nodeBudget, true);
+  const fallback = solveFeasibilityBnB(
+    orderedFlex,
+    freeMask,
+    nodeBudget,
+    true,
+    deadlineMs
+  );
   if (!fallback.feasible || !fallback.assignment) {
     return {
       plan: null,
@@ -286,6 +297,7 @@ export function computeBaseline(
       rawTotalCost: Infinity,
       usedFallbackSolver: true,
       budgetExhausted: fallback.budgetExhausted,
+      timeExhausted: fallback.timeExhausted,
       nodesExplored: fallback.nodesExplored,
     };
   }
@@ -309,6 +321,7 @@ export function computeBaseline(
     rawTotalCost,
     usedFallbackSolver: true,
     budgetExhausted: false,
+    timeExhausted: false,
     nodesExplored: fallback.nodesExplored,
   };
 }
