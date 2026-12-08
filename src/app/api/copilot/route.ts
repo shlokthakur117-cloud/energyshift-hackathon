@@ -5,12 +5,14 @@ import {
   detectUnsupportedCopilotRequest,
   parseAndValidateModelCopilotJson,
   parseScenarioPatchDeterministic,
+  serializeCompactScenarioContext,
 } from '@/lib/copilot';
 import {
   createGeminiClient,
   formatSafeGeminiErrorReason,
   getConfiguredGeminiApiKey,
   readBoundedJsonBody,
+  redactSensitiveText,
   runBoundedGeminiJsonInteraction,
 } from '@/lib/geminiServer';
 import {
@@ -21,120 +23,210 @@ import {
 import { formatSlotRange } from '@/lib/scheduler';
 import type { CopilotResponse, ScenarioData } from '@/types/energyshift';
 
-interface CopilotRequestBody {
-  prompt?: unknown;
-  scenario?: unknown;
-}
-
 const MAX_JOBS_IN_CONTEXT = 100;
 const MAX_HORIZON_IN_CONTEXT = 168;
 const MAX_WINDOWS_IN_CONTEXT = 32;
+const VALID_TARIFF_TIERS = new Set([
+  'off-peak',
+  'mid-peak',
+  'shoulder',
+  'peak',
+  'custom',
+]);
 
-function isScenarioPayloadValid(candidate: unknown): candidate is ScenarioData {
-  if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) {
-    return false;
-  }
-  const s = candidate as Partial<ScenarioData>;
-  if (!s.machine || typeof s.machine !== 'object' || Array.isArray(s.machine)) {
-    return false;
-  }
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isValidSlotWindow(
+  window: unknown,
+  horizonSlots: number,
+  labelField: 'label' | 'reason'
+): boolean {
+  if (!isPlainObject(window)) return false;
+  const startSlot = window.startSlot;
+  const endSlot = window.endSlot;
   if (
-    !Number.isInteger(s.machine.horizonSlots) ||
-    s.machine.horizonSlots < 1 ||
-    s.machine.horizonSlots > MAX_HORIZON_IN_CONTEXT ||
-    !Number.isFinite(s.machine.slotMinutes) ||
-    s.machine.slotMinutes <= 0 ||
-    !Number.isFinite(s.machine.startHourOfDay) ||
-    s.machine.startHourOfDay < 0
+    typeof startSlot !== 'number' ||
+    typeof endSlot !== 'number' ||
+    !Number.isInteger(startSlot) ||
+    !Number.isInteger(endSlot)
   ) {
     return false;
   }
+  if (startSlot < 0 || startSlot >= endSlot || endSlot > horizonSlots) {
+    return false;
+  }
+  if (window.id !== undefined && (typeof window.id !== 'string' || window.id.length > 64)) {
+    return false;
+  }
+  const textValue = window[labelField];
   if (
-    !Array.isArray(s.machine.workingWindows) ||
-    s.machine.workingWindows.length === 0 ||
-    s.machine.workingWindows.length > MAX_WINDOWS_IN_CONTEXT ||
-    !Array.isArray(s.machine.downtimeWindows) ||
-    s.machine.downtimeWindows.length > MAX_WINDOWS_IN_CONTEXT
+    textValue !== undefined &&
+    (typeof textValue !== 'string' || textValue.length > 200)
   ) {
     return false;
-  }
-  if (!Array.isArray(s.jobs) || s.jobs.length > MAX_JOBS_IN_CONTEXT) {
-    return false;
-  }
-  for (const job of s.jobs) {
-    if (!job || typeof job !== 'object' || Array.isArray(job)) return false;
-    if (
-      typeof job.id !== 'string' ||
-      job.id.trim().length === 0 ||
-      job.id.length > 48 ||
-      typeof job.name !== 'string' ||
-      job.name.length > 120 ||
-      typeof job.duration !== 'number' ||
-      !Number.isFinite(job.duration) ||
-      typeof job.energyPerSlot !== 'number' ||
-      !Number.isFinite(job.energyPerSlot) ||
-      typeof job.earliestStart !== 'number' ||
-      !Number.isFinite(job.earliestStart) ||
-      typeof job.dueTime !== 'number' ||
-      !Number.isFinite(job.dueTime)
-    ) {
-      return false;
-    }
-  }
-  if (!Array.isArray(s.tariffs) || s.tariffs.length !== s.machine.horizonSlots) {
-    return false;
-  }
-  for (const t of s.tariffs) {
-    if (!t || typeof t !== 'object' || Array.isArray(t)) return false;
-    if (
-      typeof t.slot !== 'number' ||
-      !Number.isInteger(t.slot) ||
-      typeof t.pricePerKwh !== 'number' ||
-      !Number.isFinite(t.pricePerKwh) ||
-      t.pricePerKwh < 0
-    ) {
-      return false;
-    }
   }
   return true;
 }
 
-function serializeCompactScenarioContext(scenario: ScenarioData): string {
-  const compact = {
-    horizonSlots: scenario.machine.horizonSlots,
-    slotMinutes: scenario.machine.slotMinutes,
-    startHourOfDay: scenario.machine.startHourOfDay,
-    horizonClockRange: formatSlotRange(0, scenario.machine.horizonSlots, scenario.machine),
-    currencySymbol: (scenario.machine.currencySymbol || '$').slice(0, 4),
-    workingWindows: scenario.machine.workingWindows.map((w) => ({
-      label: String(w.label ?? '').slice(0, 60),
-      startSlot: w.startSlot,
-      endSlot: w.endSlot,
-    })),
-    downtimeWindows: scenario.machine.downtimeWindows.map((d) => ({
-      reason: String(d.reason ?? '').slice(0, 60),
-      startSlot: d.startSlot,
-      endSlot: d.endSlot,
-    })),
-    tariffs: scenario.tariffs.map((t) => ({
-      slot: t.slot,
-      pricePerKwh: t.pricePerKwh,
-      tier: t.tier,
-    })),
-    jobs: scenario.jobs.map((j) => ({
-      id: j.id,
-      name: j.name.slice(0, 80),
-      duration: j.duration,
-      energyPerSlot: j.energyPerSlot,
-      earliestStart: j.earliestStart,
-      dueTime: j.dueTime,
-      locked: j.locked,
-      started: j.started,
-      fixedStartSlot: j.fixedStartSlot,
-      modifiableWithoutExplicitMention: !j.locked && !j.started,
-    })),
-  };
-  return JSON.stringify(compact);
+function isValidTariffItem(tariff: unknown, expectedSlot: number): boolean {
+  if (!isPlainObject(tariff)) return false;
+  if (
+    typeof tariff.slot !== 'number' ||
+    !Number.isInteger(tariff.slot) ||
+    tariff.slot !== expectedSlot
+  ) {
+    return false;
+  }
+  if (
+    typeof tariff.pricePerKwh !== 'number' ||
+    !Number.isFinite(tariff.pricePerKwh) ||
+    tariff.pricePerKwh < 0 ||
+    tariff.pricePerKwh > 1000
+  ) {
+    return false;
+  }
+  if (
+    tariff.tier !== undefined &&
+    (typeof tariff.tier !== 'string' || !VALID_TARIFF_TIERS.has(tariff.tier))
+  ) {
+    return false;
+  }
+  if (
+    tariff.periodLabel !== undefined &&
+    (typeof tariff.periodLabel !== 'string' || tariff.periodLabel.length > 120)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isValidJobItem(job: unknown, horizonSlots: number): boolean {
+  if (!isPlainObject(job)) return false;
+  if (
+    typeof job.id !== 'string' ||
+    job.id.trim().length === 0 ||
+    job.id.length > 48 ||
+    typeof job.name !== 'string' ||
+    job.name.length > 120
+  ) {
+    return false;
+  }
+  if (
+    typeof job.duration !== 'number' ||
+    !Number.isInteger(job.duration) ||
+    job.duration < 1 ||
+    job.duration > horizonSlots ||
+    typeof job.energyPerSlot !== 'number' ||
+    !Number.isFinite(job.energyPerSlot) ||
+    job.energyPerSlot < 0 ||
+    job.energyPerSlot > 1_000_000 ||
+    typeof job.earliestStart !== 'number' ||
+    !Number.isInteger(job.earliestStart) ||
+    job.earliestStart < 0 ||
+    job.earliestStart >= horizonSlots ||
+    typeof job.dueTime !== 'number' ||
+    !Number.isInteger(job.dueTime) ||
+    job.dueTime < 1 ||
+    job.dueTime > horizonSlots
+  ) {
+    return false;
+  }
+  if (
+    (job.locked !== undefined && typeof job.locked !== 'boolean') ||
+    (job.started !== undefined && typeof job.started !== 'boolean')
+  ) {
+    return false;
+  }
+  if (
+    job.fixedStartSlot !== undefined &&
+    job.fixedStartSlot !== null &&
+    (typeof job.fixedStartSlot !== 'number' ||
+      !Number.isInteger(job.fixedStartSlot) ||
+      job.fixedStartSlot < 0 ||
+      job.fixedStartSlot >= horizonSlots)
+  ) {
+    return false;
+  }
+  if (
+    job.notes !== undefined &&
+    (typeof job.notes !== 'string' || job.notes.length > 2000)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isScenarioPayloadValid(candidate: unknown): candidate is ScenarioData {
+  if (!isPlainObject(candidate)) return false;
+  if (!isPlainObject(candidate.machine)) return false;
+
+  const machine = candidate.machine;
+  if (
+    typeof machine.horizonSlots !== 'number' ||
+    !Number.isInteger(machine.horizonSlots) ||
+    machine.horizonSlots < 1 ||
+    machine.horizonSlots > MAX_HORIZON_IN_CONTEXT ||
+    typeof machine.slotMinutes !== 'number' ||
+    !Number.isFinite(machine.slotMinutes) ||
+    machine.slotMinutes <= 0 ||
+    machine.slotMinutes > 1440 ||
+    typeof machine.startHourOfDay !== 'number' ||
+    !Number.isFinite(machine.startHourOfDay) ||
+    machine.startHourOfDay < 0 ||
+    machine.startHourOfDay >= 24
+  ) {
+    return false;
+  }
+
+  if (
+    machine.currencySymbol !== undefined &&
+    (typeof machine.currencySymbol !== 'string' ||
+      machine.currencySymbol.length > 8)
+  ) {
+    return false;
+  }
+
+  const horizonSlots = machine.horizonSlots;
+  if (
+    !Array.isArray(machine.workingWindows) ||
+    machine.workingWindows.length === 0 ||
+    machine.workingWindows.length > MAX_WINDOWS_IN_CONTEXT ||
+    !machine.workingWindows.every((w) =>
+      isValidSlotWindow(w, horizonSlots, 'label')
+    )
+  ) {
+    return false;
+  }
+
+  if (
+    !Array.isArray(machine.downtimeWindows) ||
+    machine.downtimeWindows.length > MAX_WINDOWS_IN_CONTEXT ||
+    !machine.downtimeWindows.every((d) =>
+      isValidSlotWindow(d, horizonSlots, 'reason')
+    )
+  ) {
+    return false;
+  }
+
+  if (
+    !Array.isArray(candidate.jobs) ||
+    candidate.jobs.length > MAX_JOBS_IN_CONTEXT ||
+    !candidate.jobs.every((job) => isValidJobItem(job, horizonSlots))
+  ) {
+    return false;
+  }
+
+  if (
+    !Array.isArray(candidate.tariffs) ||
+    candidate.tariffs.length !== horizonSlots ||
+    !candidate.tariffs.every((t, idx) => isValidTariffItem(t, idx))
+  ) {
+    return false;
+  }
+
+  return true;
 }
 
 const COPILOT_RESPONSE_SCHEMA = {
@@ -204,6 +296,26 @@ const COPILOT_RESPONSE_SCHEMA = {
   additionalProperties: false,
 };
 
+function withFallbackWarning(
+  fallback: CopilotResponse,
+  warning: string
+): CopilotResponse {
+  const safeWarning = redactSensitiveText(warning);
+  if (!fallback.ok || !fallback.proposal) {
+    return fallback;
+  }
+  const warnings = [safeWarning, ...fallback.proposal.warnings];
+  return {
+    ok: true,
+    source: 'deterministic-fallback',
+    proposal: {
+      ...fallback.proposal,
+      warnings,
+    },
+    warnings,
+  };
+}
+
 export async function POST(
   request: Request
 ): Promise<NextResponse<CopilotResponse>> {
@@ -227,7 +339,7 @@ export async function POST(
     );
   }
 
-  const bodyRead = await readBoundedJsonBody<CopilotRequestBody>(request, 48_000);
+  const bodyRead = await readBoundedJsonBody(request, 48_000);
   if (!bodyRead.ok) {
     return NextResponse.json(
       {
@@ -281,25 +393,11 @@ export async function POST(
   const apiKey = getConfiguredGeminiApiKey();
   if (!apiKey) {
     const fallback = parseScenarioPatchDeterministic(prompt, scenario);
-    if (!fallback.ok) {
-      return NextResponse.json(fallback, { headers: rateHeaders });
-    }
     return NextResponse.json(
-      {
-        ok: true,
-        source: 'deterministic-fallback',
-        proposal: {
-          ...fallback.proposal!,
-          warnings: [
-            'GEMINI_API_KEY is not configured; used deterministic copilot parser instead.',
-            ...(fallback.proposal?.warnings ?? []),
-          ],
-        },
-        warnings: [
-          'GEMINI_API_KEY is not configured; used deterministic copilot parser instead.',
-          ...(fallback.warnings ?? []),
-        ],
-      },
+      withFallbackWarning(
+        fallback,
+        'GEMINI_API_KEY is not configured; used deterministic copilot parser instead.'
+      ),
       { headers: rateHeaders }
     );
   }
@@ -336,26 +434,17 @@ export async function POST(
       prompt
     );
     if (!validated.ok) {
-      const fallback = validated.error.startsWith(
-        'Gemini tariff proposal did not match the explicit request.'
-      )
-        ? parseScenarioPatchDeterministic(prompt, scenario)
-        : null;
-      if (fallback?.ok && fallback.proposal) {
-        const fallbackWarning = `Gemini's proposal did not pass request validation (${validated.error}); used the deterministic parser instead.`;
-        const warnings = [fallbackWarning, ...fallback.proposal.warnings];
-        return NextResponse.json(
-          {
-            ok: true,
-            source: 'deterministic-fallback',
-            proposal: {
-              ...fallback.proposal,
-              warnings,
-            },
-            warnings,
-          },
-          { headers: rateHeaders }
-        );
+      if (validated.errorCode === 'tariff_range_mismatch') {
+        const fallback = parseScenarioPatchDeterministic(prompt, scenario);
+        if (fallback.ok && fallback.proposal) {
+          return NextResponse.json(
+            withFallbackWarning(
+              fallback,
+              `Gemini's proposal did not pass request validation (${validated.error}); used the deterministic parser instead.`
+            ),
+            { headers: rateHeaders }
+          );
+        }
       }
 
       return NextResponse.json(
@@ -364,7 +453,7 @@ export async function POST(
           source: 'gemini',
           modelUsed,
           unsupported: validated.unsupported,
-          error: validated.error,
+          error: redactSensitiveText(validated.error),
         },
         { headers: rateHeaders }
       );
@@ -399,23 +488,19 @@ export async function POST(
           ok: false,
           source: 'deterministic-fallback',
           unsupported: fallback.unsupported,
-          error: `${fallback.error} (Note: ${reason.message}; deterministic fallback was used.)`,
+          error: redactSensitiveText(
+            `${fallback.error} (Note: ${reason.message}; deterministic fallback was used.)`
+          ),
         },
         { headers: rateHeaders }
       );
     }
 
-    const fallbackWarning = `${reason.message}; generated proposal with deterministic fallback instead.`;
     return NextResponse.json(
-      {
-        ok: true,
-        source: 'deterministic-fallback',
-        proposal: {
-          ...fallback.proposal!,
-          warnings: [fallbackWarning, ...(fallback.proposal?.warnings ?? [])],
-        },
-        warnings: [fallbackWarning, ...(fallback.warnings ?? [])],
-      },
+      withFallbackWarning(
+        fallback,
+        `${reason.message}; generated proposal with deterministic fallback instead.`
+      ),
       { headers: rateHeaders }
     );
   }

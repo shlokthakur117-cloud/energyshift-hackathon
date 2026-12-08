@@ -21,6 +21,11 @@ interface BucketEntry {
 
 const buckets = new Map<string, BucketEntry>();
 
+/**
+ * Extracts a sanitized best-effort client identifier from proxy headers.
+ * Note: Client-supplied `x-forwarded-for` values are not cryptographically
+ * authenticated; rely on edge/platform WAF rules for strict IP enforcement.
+ */
 export function getClientIdentifier(request: Request): string {
   const forwardedFor = request.headers.get('x-forwarded-for');
   if (forwardedFor) {
@@ -34,6 +39,11 @@ export function getClientIdentifier(request: Request): string {
     return realIp.replace(/[^a-zA-Z0-9.:_-]/g, '').slice(0, 64) || 'local-client';
   }
   return 'local-client';
+}
+
+function setBucketLru(bucketKey: string, entry: BucketEntry): void {
+  buckets.delete(bucketKey);
+  buckets.set(bucketKey, entry);
 }
 
 function pruneOldBuckets(now: number, windowMs: number): void {
@@ -55,9 +65,9 @@ function pruneOldBuckets(now: number, windowMs: number): void {
  *
  * Deployment limitation on Vercel serverless: because each cold start or warm
  * serverless isolate maintains independent process memory, this limiter only
- * bounds burst traffic hitting the same warm instance and is NOT durable or
+ * bounds burst traffic hitting the same warm isolate and is NOT durable or
  * global across concurrent serverless instances. Use an external store (e.g.,
- * Redis) or Vercel WAF rate limiting for strict cross-instance quotas.
+ * Upstash Redis) or Vercel WAF rate limiting for strict cross-instance quotas.
  */
 export function checkRateLimit(
   namespace: string,
@@ -78,7 +88,7 @@ export function checkRateLimit(
   if (recent.length >= limit) {
     const oldestInWindow = recent[0] ?? now;
     const retryAfterMs = Math.max(1_000, oldestInWindow + windowMs - now);
-    buckets.set(bucketKey, { timestamps: recent, lastSeen: now });
+    setBucketLru(bucketKey, { timestamps: recent, lastSeen: now });
     return {
       allowed: false,
       limit,
@@ -88,7 +98,7 @@ export function checkRateLimit(
   }
 
   recent.push(now);
-  buckets.set(bucketKey, { timestamps: recent, lastSeen: now });
+  setBucketLru(bucketKey, { timestamps: recent, lastSeen: now });
   pruneOldBuckets(now, windowMs);
 
   return {

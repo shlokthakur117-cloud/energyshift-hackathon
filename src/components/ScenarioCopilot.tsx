@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -9,6 +9,7 @@ import {
   ChevronDown,
   ChevronUp,
   Cpu,
+  Info,
   Loader2,
   ShieldAlert,
   Sparkles,
@@ -18,11 +19,20 @@ import { simulateCopilotProposal } from '@/lib/copilot';
 import type { SchedulerModuleContract } from '@/lib/contracts';
 import type {
   CopilotProposal,
-  CopilotResponse,
   OptimizationResult,
   ScenarioData,
 } from '@/types/energyshift';
-import { formatCurrency, formatKwh, getOptimalityMeta, normalizeZero } from './uiHelpers';
+import {
+  formatAiSourceLabel,
+  formatCurrency,
+  formatKwh,
+  getOptimalityMeta,
+  normalizeZero,
+  parseCopilotResponse,
+  summarizeBaselineCost,
+  summarizeOnTimeRatio,
+  summarizeResultCost,
+} from './uiHelpers';
 
 export interface CopilotAppliedSummary {
   summary: string;
@@ -53,16 +63,6 @@ export interface ScenarioCopilotProps {
   promptInputRef?: React.RefObject<HTMLTextAreaElement | null>;
 }
 
-function formatCopilotSourceLabel(
-  source: 'gemini' | 'deterministic-fallback',
-  modelUsed?: string
-): string {
-  if (source !== 'gemini') return 'Deterministic Fallback';
-  if (modelUsed === 'gemini-3.5-flash-lite') return 'Gemini 3.5 Flash-Lite';
-  if (modelUsed === 'gemini-4-hydrogen') return 'Gemini 4 Hydrogen';
-  return modelUsed ? `Gemini (${modelUsed})` : 'Gemini';
-}
-
 const DEFAULT_EXAMPLES = [
   'Set the tariff from 16:00 to 20:00 to $0.50 per kWh.',
   "Change JOB-103's due time to 23:00.",
@@ -76,35 +76,6 @@ const INFEASIBLE_EXAMPLES = [
   'Add a three-hour job using 80 kWh per slot, due by 23:00.',
   'Split JOB-303 across maintenance downtime.',
 ];
-
-function summarizeResultCost(
-  res: OptimizationResult,
-  currencySymbol: string
-): string {
-  if (!res.feasible || !res.proposed) return 'Infeasible';
-  return formatCurrency(res.proposed.metrics.totalCost, currencySymbol);
-}
-
-function summarizeBaselineCost(
-  res: OptimizationResult,
-  currencySymbol: string
-): string {
-  if (!res.baseline) return 'Unavailable';
-  return formatCurrency(res.baseline.metrics.totalCost, currencySymbol);
-}
-
-function summarizeOnTime(
-  res: OptimizationResult,
-  fallbackTotalJobs: number
-): string {
-  if (res.proposed) {
-    return `${res.proposed.metrics.onTimeJobs} / ${res.proposed.metrics.totalJobs}`;
-  }
-  if (res.baseline) {
-    return `${res.baseline.metrics.onTimeJobs} / ${res.baseline.metrics.totalJobs}`;
-  }
-  return `0 / ${fallbackTotalJobs}`;
-}
 
 export function ScenarioCopilot({
   scenario,
@@ -128,6 +99,11 @@ export function ScenarioCopilot({
     unsupported?: boolean;
     source?: 'gemini' | 'deterministic-fallback';
   } | null>(null);
+
+  useEffect(() => {
+    setPendingResponse(null);
+    setRejectionMessage(null);
+  }, [scenario.id]);
 
   const currency = scenario.machine.currencySymbol || '$';
   const examplePrompts =
@@ -168,14 +144,16 @@ export function ScenarioCopilot({
         }),
       });
 
-      const payload = (await response.json()) as CopilotResponse;
-      if (!response.ok || !payload.ok || !payload.proposal) {
+      const rawJson: unknown = await response.json();
+      const payload = parseCopilotResponse(rawJson);
+
+      if (!payload || !response.ok || !payload.ok || !payload.proposal) {
         setRejectionMessage({
           text:
-            payload.error ||
+            payload?.error ||
             'Could not produce a valid scenario change proposal for that request.',
-          unsupported: payload.unsupported,
-          source: payload.source,
+          unsupported: payload?.unsupported,
+          source: payload?.source,
         });
         return;
       }
@@ -219,21 +197,21 @@ export function ScenarioCopilot({
     >
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3.5">
-        <div className="flex items-start gap-2.5">
+        <div className="flex min-w-0 items-start gap-2.5">
           <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-sky-300">
             <Bot className="h-4 w-4" aria-hidden="true" />
           </div>
-          <div>
+          <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-sm font-semibold text-slate-900">
                 AI Scenario Copilot (What-If Assistant)
               </h2>
-              <span className="rounded border border-slate-300 bg-slate-100 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-700">
-                Preview Before Apply · Deterministic Solver Always Computes Schedule
+              <span className="rounded border border-slate-300 bg-slate-100 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-slate-800">
+                Preview Before Apply · Deterministic Solver Computes Schedule
               </span>
             </div>
             <p className="mt-0.5 text-xs text-slate-600">
-              Ask in plain English to propose tariff or job input edits. Changes require explicit review and never auto-accept or export schedules.
+              Propose tariff or job input edits for this single bottleneck machine ({scenario.machine.machineName}). All changes require explicit review and never auto-accept or auto-dispatch.
             </p>
           </div>
         </div>
@@ -243,7 +221,7 @@ export function ScenarioCopilot({
           onClick={() => setExpanded((prev) => !prev)}
           aria-expanded={expanded}
           aria-controls="scenario-copilot-body"
-          className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+          className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50"
         >
           {expanded ? (
             <>
@@ -259,10 +237,30 @@ export function ScenarioCopilot({
 
       {expanded && (
         <div id="scenario-copilot-body" className="space-y-4 p-4">
+          {/* Scope & Unsupported Boundaries Disclosure */}
+          <div
+            role="note"
+            aria-label="Single bottleneck machine scope and unsupported constraint boundaries"
+            className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-700"
+          >
+            <div className="flex items-start gap-2">
+              <Info className="mt-0.5 h-4 w-4 shrink-0 text-sky-700" aria-hidden="true" />
+              <div className="space-y-1">
+                <div className="font-semibold text-slate-900">
+                  Single-Machine Scope &amp; Model Guardrails
+                </div>
+                <p className="leading-relaxed">
+                  <strong>Supported:</strong> tariff price ranges, job deadlines/release slots/durations/kWh, adding jobs, and locking/pinning jobs.{' '}
+                  <strong>Out of scope (safely rejected):</strong> multi-machine routing, splitting a job across downtime or closed windows (all runs are continuous and non-preemptive), and live utility tariff feeds or MES/PLC connections.
+                </p>
+              </div>
+            </div>
+          </div>
+
           {/* Example Prompts */}
           <div>
-            <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
-              Try an Example Request
+            <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-700">
+              Sample What-If Requests
             </span>
             <div className="mt-1.5 flex flex-wrap gap-1.5">
               {examplePrompts.map((example) => (
@@ -273,7 +271,7 @@ export function ScenarioCopilot({
                     onPromptChange(example);
                     setRejectionMessage(null);
                   }}
-                  className="rounded-md border border-slate-300 bg-slate-50 px-2.5 py-1 text-left text-xs font-medium text-slate-800 transition hover:border-sky-400 hover:bg-sky-50"
+                  className="rounded-md border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-left text-xs font-medium text-slate-800 transition hover:border-sky-500 hover:bg-sky-50"
                 >
                   {example}
                 </button>
@@ -285,7 +283,7 @@ export function ScenarioCopilot({
           <form onSubmit={handleSubmit} className="space-y-2.5">
             <label
               htmlFor="copilot-prompt-input"
-              className="block text-xs font-semibold text-slate-800"
+              className="block text-xs font-semibold text-slate-900"
             >
               What-If Scenario Request (max 1,000 characters)
             </label>
@@ -299,12 +297,12 @@ export function ScenarioCopilot({
                 value={promptValue}
                 onChange={(e) => onPromptChange(e.target.value)}
                 placeholder='e.g. "Set the tariff from 16:00 to 20:00 to $0.50 per kWh." or "Add a three-hour job using 80 kWh per slot, due by 23:00."'
-                className="min-h-[60px] w-full flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                className="min-h-[60px] w-full flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-500 focus:border-sky-600 focus:ring-2 focus:ring-sky-600/20"
               />
               <button
                 type="submit"
                 disabled={loading}
-                className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-400 sm:min-w-[165px]"
+                className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-700 sm:min-w-[165px]"
               >
                 {loading ? (
                   <>
@@ -325,77 +323,105 @@ export function ScenarioCopilot({
           {rejectionMessage && (
             <div
               role="alert"
-              className="rounded-lg border border-rose-300 bg-rose-50 px-3.5 py-3 text-xs text-rose-950"
+              className="rounded-lg border-2 border-rose-300 bg-rose-50 px-3.5 py-3 text-xs text-rose-950"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 font-semibold text-rose-900">
+                <div className="flex items-center gap-1.5 font-semibold text-rose-950">
                   <ShieldAlert className="h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
                   <span>
                     {rejectionMessage.unsupported
-                      ? 'Unsupported Request / Optimizer Limitation'
+                      ? 'Unsupported Request / Optimizer Boundary'
                       : 'Proposal Rejected'}
                   </span>
                 </div>
                 {rejectionMessage.source && (
-                  <span className="rounded border border-rose-300 bg-white px-2 py-0.5 text-[10px] font-semibold uppercase text-rose-900">
+                  <span className="rounded border border-rose-300 bg-white px-2 py-0.5 text-[10px] font-bold uppercase text-rose-950">
                     {rejectionMessage.source === 'gemini'
                       ? 'Gemini Validated'
                       : 'Deterministic Fallback'}
                   </span>
                 )}
               </div>
-              <p className="mt-1 leading-relaxed text-rose-900">
+              <p className="mt-1 leading-relaxed text-rose-950">
                 {rejectionMessage.text}
               </p>
             </div>
           )}
 
-          {/* Unapplied Pending Proposal Preview */}
+          {/* STATE 1: Pending Proposal Review + Deterministic Simulation Preview (Unapplied) */}
           {pendingResponse && simulation && (
             <div
               role="region"
-              aria-label="Review proposed scenario changes"
-              className="space-y-3 rounded-xl border-2 border-sky-300 bg-sky-50/50 p-4"
+              aria-label="Pending copilot proposal and deterministic simulation preview (unapplied)"
+              className="space-y-3 rounded-xl border-2 border-dashed border-sky-500 bg-sky-50/70 p-4"
             >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-sky-950">
-                    <Sparkles className="h-3.5 w-3.5 text-sky-700" aria-hidden="true" />
-                    Review Proposed Scenario Patch (Not Yet Applied)
+              {/* Workflow Step Pills */}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sky-200 pb-2.5">
+                <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-bold uppercase tracking-wide">
+                  <span className="rounded border border-sky-400 bg-white px-2 py-0.5 text-sky-950">
+                    1. Pending Proposal
                   </span>
-                  <h3 className="mt-0.5 text-sm font-semibold text-slate-900">
-                    {pendingResponse.proposal.summary}
-                  </h3>
+                  <ArrowRight className="h-3 w-3 text-sky-700" aria-hidden="true" />
+                  <span className="rounded border border-sky-500 bg-sky-100 px-2 py-0.5 text-sky-950">
+                    2. Simulation Preview (Unapplied)
+                  </span>
+                  <ArrowRight className="h-3 w-3 text-sky-700" aria-hidden="true" />
+                  <span className="rounded border border-amber-400 bg-amber-100 px-2 py-0.5 text-amber-950">
+                    3. Awaiting Apply or Discard
+                  </span>
                 </div>
+
                 <span
                   className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-semibold ${
                     pendingResponse.source === 'gemini'
                       ? 'border-sky-300 bg-sky-100 text-sky-950'
-                      : 'border-slate-300 bg-white text-slate-800'
+                      : 'border-amber-400 bg-amber-100 text-amber-950'
                   }`}
                 >
                   <Cpu className="h-3 w-3" aria-hidden="true" />
-                  {formatCopilotSourceLabel(
+                  {formatAiSourceLabel(
                     pendingResponse.source,
                     pendingResponse.modelUsed
                   )}
                 </span>
               </div>
 
-              <p className="text-xs leading-relaxed text-slate-700">
-                {pendingResponse.proposal.explanation}
-              </p>
+              <div>
+                <div className="text-[11px] font-bold uppercase tracking-wide text-sky-950">
+                  UNAPPLIED PROPOSAL PREVIEW — Working scenario has not changed yet
+                </div>
+                <h3 className="mt-0.5 text-sm font-semibold text-slate-950">
+                  {pendingResponse.proposal.summary}
+                </h3>
+                <p className="mt-1 text-xs leading-relaxed text-slate-700">
+                  {pendingResponse.proposal.explanation}
+                </p>
+              </div>
+
+              {pendingResponse.source === 'deterministic-fallback' && (
+                <div
+                  role="note"
+                  className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950"
+                >
+                  <strong>Deterministic Fallback Mode:</strong> Live Gemini AI was unavailable or bypassed, so the built-in deterministic rule parser generated this structured edit. All schedule costs and feasibility are computed by the deterministic solver.
+                </div>
+              )}
 
               {/* Structured Input Diffs */}
               <div className="rounded-lg border border-slate-200 bg-white p-3">
-                <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-700">
                   Proposed Input Changes
                 </div>
-                <ul className="mt-1.5 space-y-1 text-xs text-slate-800">
+                <ul className="mt-1.5 space-y-1 text-xs text-slate-900">
                   {simulation.changePreviews.map((item, idx) => (
-                    <li key={`preview-change-${idx}`} className="flex items-start gap-2">
-                      <span className="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-sky-600" />
-                      <span className="font-mono text-[11px]">{item}</span>
+                    <li
+                      key={`preview-change-${idx}`}
+                      className="flex min-w-0 items-start gap-2"
+                    >
+                      <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-sky-700" />
+                      <span className="min-w-0 break-words font-mono text-[11px]">
+                        {item}
+                      </span>
                     </li>
                   ))}
                 </ul>
@@ -404,7 +430,7 @@ export function ScenarioCopilot({
               {pendingResponse.proposal.warnings.length > 0 && (
                 <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950">
                   <div className="flex items-center gap-1.5 font-semibold">
-                    <AlertTriangle className="h-3.5 w-3.5 text-amber-700" aria-hidden="true" />
+                    <AlertTriangle className="h-3.5 w-3.5 text-amber-800" aria-hidden="true" />
                     Parser / Validation Notes
                   </div>
                   <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px]">
@@ -416,31 +442,44 @@ export function ScenarioCopilot({
               )}
 
               {/* Pre-Apply Deterministic Simulation Comparison */}
-              <div className="rounded-lg border border-slate-200 bg-white p-3">
+              <div
+                role="region"
+                aria-label="Deterministic simulation preview before vs if applied"
+                className="rounded-lg border border-sky-300 bg-white p-3"
+              >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-700">
-                    Deterministic Solver Simulation Preview (Before vs. If Applied)
+                  <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-800">
+                    Deterministic Solver Simulation Preview (Current vs. If Applied)
                   </span>
                   {scenario.isSampleData && (
-                    <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold uppercase text-amber-900">
+                    <span className="rounded border border-amber-300 bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold uppercase text-amber-950">
                       Sample Data Estimate
                     </span>
                   )}
                 </div>
 
-                <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-4">
+                {!simulation.projectedResult.feasible && (
+                  <div className="mt-2 flex items-center gap-1.5 rounded border border-rose-300 bg-rose-50 px-2.5 py-1.5 text-xs font-medium text-rose-950">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-700" aria-hidden="true" />
+                    <span>
+                      Simulated outcome is infeasible — applying these changes will block schedule acceptance until conflicts are resolved.
+                    </span>
+                  </div>
+                )}
+
+                <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
                   <div className="rounded border border-slate-200 bg-slate-50 p-2">
-                    <div className="text-[10px] font-medium uppercase text-slate-600">
+                    <div className="text-[10px] font-semibold uppercase text-slate-600">
                       Proposed Cost
                     </div>
-                    <div className="mt-0.5 flex items-center gap-1.5 text-xs font-semibold text-slate-900 tabular-nums">
+                    <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs font-semibold text-slate-950 tabular-nums">
                       <span>{summarizeResultCost(simulation.currentResult, currency)}</span>
-                      <ArrowRight className="h-3 w-3 text-slate-500" aria-hidden="true" />
+                      <ArrowRight className="h-3 w-3 text-slate-600" aria-hidden="true" />
                       <span
                         className={
                           simulation.projectedResult.feasible
-                            ? 'text-sky-800'
-                            : 'text-rose-700'
+                            ? 'text-sky-900'
+                            : 'text-rose-800'
                         }
                       >
                         {summarizeResultCost(simulation.projectedResult, currency)}
@@ -449,12 +488,12 @@ export function ScenarioCopilot({
                   </div>
 
                   <div className="rounded border border-slate-200 bg-slate-50 p-2">
-                    <div className="text-[10px] font-medium uppercase text-slate-600">
-                      Baseline Cost
+                    <div className="text-[10px] font-semibold uppercase text-slate-600">
+                      Baseline Cost (EDD)
                     </div>
-                    <div className="mt-0.5 flex items-center gap-1.5 text-xs font-semibold text-slate-900 tabular-nums">
+                    <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs font-semibold text-slate-950 tabular-nums">
                       <span>{summarizeBaselineCost(simulation.currentResult, currency)}</span>
-                      <ArrowRight className="h-3 w-3 text-slate-500" aria-hidden="true" />
+                      <ArrowRight className="h-3 w-3 text-slate-600" aria-hidden="true" />
                       <span>
                         {summarizeBaselineCost(simulation.projectedResult, currency)}
                       </span>
@@ -462,13 +501,14 @@ export function ScenarioCopilot({
                   </div>
 
                   <div className="rounded border border-slate-200 bg-slate-50 p-2">
-                    <div className="text-[10px] font-medium uppercase text-slate-600">
+                    <div className="text-[10px] font-semibold uppercase text-slate-600">
                       On-Time &amp; Feasibility
                     </div>
-                    <div className="mt-0.5 text-xs font-semibold text-slate-900 tabular-nums">
-                      {summarizeOnTime(simulation.currentResult, scenario.jobs.length)} {'->'}{' '}
+                    <div className="mt-0.5 text-xs font-semibold text-slate-950 tabular-nums">
+                      {summarizeOnTimeRatio(simulation.currentResult, scenario.jobs.length)}{' '}
+                      {'->'}{' '}
                       {simulation.projectedResult.feasible
-                        ? `${summarizeOnTime(
+                        ? `${summarizeOnTimeRatio(
                             simulation.projectedResult,
                             simulation.previewScenario.jobs.length
                           )} (Feasible)`
@@ -477,10 +517,10 @@ export function ScenarioCopilot({
                   </div>
 
                   <div className="rounded border border-slate-200 bg-slate-50 p-2">
-                    <div className="text-[10px] font-medium uppercase text-slate-600">
+                    <div className="text-[10px] font-semibold uppercase text-slate-600">
                       Optimizer Status
                     </div>
-                    <div className="mt-0.5 text-xs font-semibold text-slate-900">
+                    <div className="mt-0.5 text-xs font-semibold text-slate-950">
                       {getOptimalityMeta(simulation.projectedResult.optimalityStatus).shortLabel}
                     </div>
                   </div>
@@ -488,14 +528,14 @@ export function ScenarioCopilot({
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                <p className="text-[11px] text-slate-600">
+                <p className="text-[11px] font-medium text-slate-700">
                   Applying updates your working scenario and runs the deterministic optimizer immediately. Acceptance and export remain manual.
                 </p>
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     onClick={handleDiscard}
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+                    className="inline-flex items-center gap-1 rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-semibold text-rose-900 hover:bg-rose-50"
                   >
                     <X className="h-3.5 w-3.5" aria-hidden="true" />
                     Discard Proposal
@@ -513,40 +553,43 @@ export function ScenarioCopilot({
             </div>
           )}
 
-          {/* Post-Apply Before vs. After Outcome Card */}
+          {/* STATE 2: Applied Working Scenario (Recalculated, Not Accepted) */}
           {appliedSummary && !pendingResponse && (
             <div
-              role="status"
-              aria-label="Applied copilot proposal comparison"
-              className="rounded-xl border border-emerald-300 bg-emerald-50/60 p-4"
+              role="region"
+              aria-label="Applied working scenario recalculation (not yet accepted)"
+              className="rounded-xl border-2 border-indigo-400 bg-indigo-50/50 p-4"
             >
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="inline-flex items-center gap-1 rounded bg-emerald-100 px-2 py-0.5 text-[10px] font-bold uppercase text-emerald-950">
+                    <span className="inline-flex items-center gap-1 rounded border border-indigo-400 bg-indigo-100 px-2 py-0.5 text-[10px] font-bold uppercase text-indigo-950">
                       <Check className="h-3 w-3" aria-hidden="true" />
-                      Applied &amp; Recalculated
+                      Applied &amp; Recalculated · Not Yet Accepted
                     </span>
                     <span className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[10px] font-semibold uppercase text-slate-800">
-                      {formatCopilotSourceLabel(
+                      {formatAiSourceLabel(
                         appliedSummary.source,
                         appliedSummary.modelUsed
                       )}
                     </span>
                     {appliedSummary.isSampleData && (
-                      <span className="rounded bg-amber-100 px-2 py-0.5 text-[10px] font-bold uppercase text-amber-900">
+                      <span className="rounded border border-amber-300 bg-amber-100 px-2 py-0.5 text-[10px] font-bold uppercase text-amber-950">
                         Sample Data Estimate
                       </span>
                     )}
                   </div>
-                  <h3 className="mt-1 text-sm font-semibold text-slate-900">
+                  <h3 className="mt-1 text-sm font-semibold text-slate-950">
                     {appliedSummary.summary}
                   </h3>
+                  <p className="mt-0.5 text-xs text-slate-700">
+                    Working scenario updated and recalculated by the deterministic solver. Review the schedule above and use <strong>Accept Schedule</strong> below when ready to log or dispatch.
+                  </p>
                 </div>
                 <button
                   type="button"
                   onClick={onDismissAppliedSummary}
-                  className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                  className="rounded border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-800 hover:bg-slate-50"
                 >
                   Dismiss
                 </button>
@@ -554,16 +597,16 @@ export function ScenarioCopilot({
 
               <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
                 <div className="rounded-lg border border-slate-200 bg-white p-2.5">
-                  <div className="text-[10px] font-medium uppercase text-slate-600">
+                  <div className="text-[10px] font-semibold uppercase text-slate-600">
                     Proposed Cost
                   </div>
-                  <div className="mt-0.5 text-xs font-semibold text-slate-900 tabular-nums">
+                  <div className="mt-0.5 text-xs font-semibold text-slate-950 tabular-nums">
                     {summarizeResultCost(appliedSummary.before, currency)} {'->'}{' '}
                     <span
                       className={
                         appliedSummary.after.feasible
-                          ? 'text-emerald-800'
-                          : 'text-rose-700'
+                          ? 'text-indigo-900'
+                          : 'text-rose-800'
                       }
                     >
                       {summarizeResultCost(appliedSummary.after, currency)}
@@ -573,7 +616,7 @@ export function ScenarioCopilot({
                     appliedSummary.before.proposed &&
                     appliedSummary.after.feasible &&
                     appliedSummary.after.proposed && (
-                      <div className="mt-0.5 text-[10px] text-slate-600 tabular-nums">
+                      <div className="mt-0.5 text-[10px] text-slate-700 tabular-nums">
                         Delta:{' '}
                         {(() => {
                           const diff = normalizeZero(
@@ -587,36 +630,37 @@ export function ScenarioCopilot({
                 </div>
 
                 <div className="rounded-lg border border-slate-200 bg-white p-2.5">
-                  <div className="text-[10px] font-medium uppercase text-slate-600">
-                    Baseline Cost
+                  <div className="text-[10px] font-semibold uppercase text-slate-600">
+                    Baseline Cost (EDD)
                   </div>
-                  <div className="mt-0.5 text-xs font-semibold text-slate-900 tabular-nums">
+                  <div className="mt-0.5 text-xs font-semibold text-slate-950 tabular-nums">
                     {summarizeBaselineCost(appliedSummary.before, currency)} {'->'}{' '}
                     {summarizeBaselineCost(appliedSummary.after, currency)}
                   </div>
                 </div>
 
                 <div className="rounded-lg border border-slate-200 bg-white p-2.5">
-                  <div className="text-[10px] font-medium uppercase text-slate-600">
+                  <div className="text-[10px] font-semibold uppercase text-slate-600">
                     On-Time Jobs
                   </div>
-                  <div className="mt-0.5 text-xs font-semibold text-slate-900 tabular-nums">
-                    {summarizeOnTime(appliedSummary.before, scenario.jobs.length)} {'->'}{' '}
-                    {summarizeOnTime(appliedSummary.after, scenario.jobs.length)}
+                  <div className="mt-0.5 text-xs font-semibold text-slate-950 tabular-nums">
+                    {summarizeOnTimeRatio(appliedSummary.before, scenario.jobs.length)}{' '}
+                    {'->'}{' '}
+                    {summarizeOnTimeRatio(appliedSummary.after, scenario.jobs.length)}
                   </div>
                 </div>
 
                 <div className="rounded-lg border border-slate-200 bg-white p-2.5">
-                  <div className="text-[10px] font-medium uppercase text-slate-600">
+                  <div className="text-[10px] font-semibold uppercase text-slate-600">
                     Feasibility
                   </div>
-                  <div className="mt-0.5 text-xs font-semibold text-slate-900">
+                  <div className="mt-0.5 text-xs font-semibold text-slate-950">
                     {appliedSummary.before.feasible ? 'Feasible' : 'Infeasible'} {'->'}{' '}
                     <span
                       className={
                         appliedSummary.after.feasible
                           ? 'text-emerald-800'
-                          : 'text-rose-700'
+                          : 'text-rose-800'
                       }
                     >
                       {appliedSummary.after.feasible ? 'Feasible' : 'Infeasible'}
@@ -625,14 +669,14 @@ export function ScenarioCopilot({
                 </div>
 
                 <div className="rounded-lg border border-slate-200 bg-white p-2.5">
-                  <div className="text-[10px] font-medium uppercase text-slate-600">
+                  <div className="text-[10px] font-semibold uppercase text-slate-600">
                     Optimizer Status
                   </div>
-                  <div className="mt-0.5 text-xs font-semibold text-slate-900">
+                  <div className="mt-0.5 text-xs font-semibold text-slate-950">
                     {getOptimalityMeta(appliedSummary.after.optimalityStatus).shortLabel}
                   </div>
                   {appliedSummary.after.savings && appliedSummary.after.feasible && (
-                    <div className="mt-0.5 text-[10px] text-slate-600 tabular-nums">
+                    <div className="mt-0.5 text-[10px] text-slate-700 tabular-nums">
                       Peak avoided: {formatKwh(appliedSummary.after.savings.peakEnergyAvoidedKwh)} kWh
                     </div>
                   )}

@@ -13,6 +13,13 @@ export interface FeasibilitySolveResult {
   assignment: Map<string, number> | null;
   nodesExplored: number;
   budgetExhausted: boolean;
+  timeExhausted: boolean;
+}
+
+export function nowMs(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
 }
 
 /**
@@ -106,11 +113,12 @@ export function clearMask(
 
 /**
  * Precomputes all contiguous valid start slots for a flexible job against `freeMask`.
+ * When `tariffs` is `null` (feasibility-only mode), skips cost computation.
  */
 export function buildJobCandidates(
   job: JobInput,
   freeMask: boolean[],
-  tariffs: TariffSlot[],
+  tariffs: TariffSlot[] | null,
   wordCount: number
 ): CandidatePlacement[] {
   const candidates: CandidatePlacement[] = [];
@@ -124,13 +132,15 @@ export function buildJobCandidates(
         valid = false;
         break;
       }
-      rawCost += job.energyPerSlot * tariffs[t].pricePerKwh;
+      if (tariffs !== null) {
+        rawCost += job.energyPerSlot * tariffs[t].pricePerKwh;
+      }
     }
     if (valid) {
       candidates.push({
         startSlot: s,
         rawCost,
-        roundedCost: round4(rawCost),
+        roundedCost: tariffs !== null ? round4(rawCost) : 0,
         mask: buildIntervalBitmask(s, s + job.duration, wordCount),
       });
     }
@@ -140,14 +150,16 @@ export function buildJobCandidates(
 }
 
 /**
- * Exact Branch-and-Bound feasibility solver with MRV, capacity pruning, and optional
- * start-slot-sum minimization (for deterministic baseline fallback when greedy EDD conflicts).
+ * Exact Branch-and-Bound feasibility solver with MRV, capacity pruning, bounded node/time
+ * guards, and optional start-slot-sum minimization (for deterministic baseline fallback
+ * when greedy EDD conflicts).
  */
 export function solveFeasibilityBnB(
   flexJobs: JobInput[],
   freeMask: boolean[],
   nodeBudget: number,
-  minimizeStartSum: boolean
+  minimizeStartSum: boolean,
+  deadlineMs?: number
 ): FeasibilitySolveResult {
   const horizonSlots = freeMask.length;
   const wordCount = Math.max(1, Math.ceil(horizonSlots / 32));
@@ -160,19 +172,13 @@ export function solveFeasibilityBnB(
       assignment: new Map<string, number>(),
       nodesExplored: 0,
       budgetExhausted: false,
+      timeExhausted: false,
     };
   }
 
   const orderedJobs = [...flexJobs].sort(compareJobsEDD);
-  const dummyTariffs: TariffSlot[] = freeMask.map((_, idx) => ({
-    slot: idx,
-    pricePerKwh: 0,
-    periodLabel: '',
-    tier: 'custom',
-  }));
-
   const allCandidates = orderedJobs.map((job) =>
-    buildJobCandidates(job, freeMask, dummyTariffs, wordCount)
+    buildJobCandidates(job, freeMask, null, wordCount)
   );
 
   let totalDuration = 0;
@@ -184,6 +190,7 @@ export function solveFeasibilityBnB(
         assignment: null,
         nodesExplored: 0,
         budgetExhausted: false,
+        timeExhausted: false,
       };
     }
   }
@@ -194,6 +201,7 @@ export function solveFeasibilityBnB(
       assignment: null,
       nodesExplored: 0,
       budgetExhausted: false,
+      timeExhausted: false,
     };
   }
 
@@ -203,11 +211,17 @@ export function solveFeasibilityBnB(
   let bestStartSum = Infinity;
   let nodesExplored = 0;
   let budgetExhausted = false;
+  let timeExhausted = false;
   let foundAny = false;
 
   const compatibleLists: CandidatePlacement[][] = Array.from({ length: n }, () => []);
 
-  function dfs(depth: number, currentStartSum: number, freeRemaining: number, durRemaining: number): void {
+  function dfs(
+    depth: number,
+    currentStartSum: number,
+    freeRemaining: number,
+    durRemaining: number
+  ): void {
     if (budgetExhausted || (!minimizeStartSum && foundAny)) {
       return;
     }
@@ -219,9 +233,23 @@ export function solveFeasibilityBnB(
     if (depth === n) {
       if (!minimizeStartSum || currentStartSum < bestStartSum) {
         bestStartSum = currentStartSum;
-        bestStarts = currentStarts.slice();
+        if (bestStarts === null) {
+          bestStarts = currentStarts.slice();
+        } else {
+          bestStarts.set(currentStarts);
+        }
         foundAny = true;
       }
+      return;
+    }
+
+    if (
+      deadlineMs !== undefined &&
+      (nodesExplored === 0 || (nodesExplored & 255) === 0) &&
+      nowMs() >= deadlineMs
+    ) {
+      budgetExhausted = true;
+      timeExhausted = true;
       return;
     }
 
@@ -273,17 +301,21 @@ export function solveFeasibilityBnB(
       return;
     }
 
-    // Copy chosen job's compatible candidates before recursive calls overwrite shared buffers.
-    const branchCands = compatibleLists[chosenIdx].slice();
-    const jobDur = orderedJobs[chosenIdx].duration;
+    // `assigned[chosenIdx] = 1` prevents child frames from overwriting `compatibleLists[chosenIdx]`.
     assigned[chosenIdx] = 1;
+    const branchCands = compatibleLists[chosenIdx];
+    const jobDur = orderedJobs[chosenIdx].duration;
 
     for (let k = 0; k < branchCands.length; k++) {
       if (budgetExhausted || (!minimizeStartSum && foundAny)) {
         break;
       }
       const cand = branchCands[k];
-      if (minimizeStartSum && currentStartSum + cand.startSlot + (minStartLb - branchCands[0].startSlot) >= bestStartSum) {
+      if (
+        minimizeStartSum &&
+        currentStartSum + cand.startSlot + (minStartLb - branchCands[0].startSlot) >=
+          bestStartSum
+      ) {
         // Since branchCands are ordered by startSlot ASC, further candidates cannot improve bestStartSum
         break;
       }
@@ -313,6 +345,7 @@ export function solveFeasibilityBnB(
       assignment: null,
       nodesExplored,
       budgetExhausted,
+      timeExhausted,
     };
   }
 
@@ -327,5 +360,6 @@ export function solveFeasibilityBnB(
     assignment: resultMap,
     nodesExplored,
     budgetExhausted,
+    timeExhausted,
   };
 }

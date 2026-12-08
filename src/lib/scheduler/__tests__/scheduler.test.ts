@@ -924,4 +924,49 @@ describe('Explainer Edge Cases', () => {
     expect(blocks[0]).toMatchObject({ startSlot: 0, endSlot: 2 });
     expect(blocks[1]).toMatchObject({ startSlot: 4, endSlot: 5 });
   });
+
+  it('enforces wall-clock timeBudgetMs safety guard without mislabeling as proven_optimal', () => {
+    const prices = Array.from({ length: 24 }, (_, t) =>
+      round4(0.1 + ((t * 7) % 11) * 0.03)
+    );
+    const jobs = Array.from({ length: 8 }, (_, idx) =>
+      makeJob({
+        id: `tb-${idx}`,
+        duration: 2,
+        energyPerSlot: 5 + idx * 3,
+        earliestStart: 0,
+        dueTime: 24,
+      })
+    );
+    const scenario = makeScenario({
+      machine: makeMachine({ horizonSlots: 24 }),
+      tariffs: makeTariffs(prices),
+      jobs,
+    });
+
+    const result = optimizeSchedule(scenario, { timeBudgetMs: 0 });
+    expect(result.feasible).toBe(true);
+    expect(result.optimalityStatus).toBe('heuristic_recommendation');
+    expect(result.searchStats.exhaustive).toBe(false);
+    expect(result.algorithmName).toBe('Bounded Search Heuristic (Time Budget Reached)');
+    expect(result.proposed?.policyLabel.toLowerCase()).not.toContain('optimal');
+
+    // Baseline fallback solver also respects timeBudgetMs and refuses false infeasibility
+    const eddFallbackScenario = makeScenario({
+      machine: makeMachine({ horizonSlots: 10 }),
+      tariffs: makeTariffs(Array(10).fill(0.1)),
+      jobs: [
+        makeJob({ id: 'j1', earliestStart: 2, dueTime: 4, duration: 1 }),
+        makeJob({ id: 'j2', earliestStart: 0, dueTime: 5, duration: 3 }),
+      ],
+    });
+    const baseInterrupted = optimizeSchedule(eddFallbackScenario, { timeBudgetMs: 0 });
+    expect(baseInterrupted.feasible).toBe(false);
+    expect(baseInterrupted.searchStats.exhaustive).toBe(false);
+    expect(
+      baseInterrupted.infeasibility?.details.some(
+        (d) => d.code === 'search_budget_exhausted'
+      )
+    ).toBe(true);
+  });
 });

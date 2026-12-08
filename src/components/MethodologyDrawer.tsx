@@ -1,7 +1,8 @@
 'use client';
 
-import React, { useEffect } from 'react';
+import React, { useRef } from 'react';
 import { BookOpen, X } from 'lucide-react';
+import { useDialogFocusTrap } from './useDialogFocusTrap';
 
 export interface MethodologyDrawerProps {
   isOpen: boolean;
@@ -9,14 +10,9 @@ export interface MethodologyDrawerProps {
 }
 
 export function MethodologyDrawer({ isOpen, onClose }: MethodologyDrawerProps) {
-  useEffect(() => {
-    if (!isOpen) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose]);
+  const dialogRef = useRef<HTMLElement | null>(null);
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  useDialogFocusTrap(isOpen, dialogRef, onClose, closeButtonRef);
 
   if (!isOpen) return null;
 
@@ -26,35 +22,44 @@ export function MethodologyDrawer({ isOpen, onClose }: MethodologyDrawerProps) {
       onClick={onClose}
     >
       <aside
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby="methodology-title"
+        aria-describedby="methodology-desc"
         onClick={(e) => e.stopPropagation()}
         className="flex h-full w-full max-w-lg flex-col border-l border-slate-200 bg-white shadow-2xl"
       >
         <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
           <div className="flex items-center gap-2">
-            <BookOpen className="h-5 w-5 text-sky-700" aria-hidden="true" />
-            <h2
-              id="methodology-title"
-              className="text-base font-semibold text-slate-900"
-            >
-              EnergyShift Methodology &amp; Guardrails
-            </h2>
+            <BookOpen className="h-5 w-5 shrink-0 text-sky-700" aria-hidden="true" />
+            <div>
+              <h2
+                id="methodology-title"
+                className="text-base font-semibold text-slate-900"
+              >
+                EnergyShift Methodology &amp; Guardrails
+              </h2>
+              <p id="methodology-desc" className="text-[11px] text-slate-600">
+                Solver guarantees, single-machine boundaries, and decision-support limits.
+              </p>
+            </div>
           </div>
           <button
+            ref={closeButtonRef}
             type="button"
             onClick={onClose}
             aria-label="Close help and methodology panel"
-            className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+            className="rounded-lg p-1.5 text-slate-600 hover:bg-slate-100 hover:text-slate-900"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
 
-        <div className="flex-1 space-y-5 overflow-y-auto p-5 text-xs leading-relaxed text-slate-700">
+        <div className="flex-1 space-y-5 overflow-y-auto p-5 text-xs leading-relaxed text-slate-800">
           <section className="space-y-1.5">
-            <h3 className="text-sm font-semibold text-slate-900">
+            <h3 className="text-sm font-semibold text-slate-950">
               1. Single-Machine Bottleneck Scheduling
             </h3>
             <p>
@@ -68,12 +73,12 @@ export function MethodologyDrawer({ isOpen, onClose }: MethodologyDrawerProps) {
           </section>
 
           <section className="space-y-1.5">
-            <h3 className="text-sm font-semibold text-slate-900">
+            <h3 className="text-sm font-semibold text-slate-950">
               2. Baseline vs. Proposed Schedule
             </h3>
             <p>
-              The <strong>Baseline Dispatch</strong> models an unoptimized
-              Earliest Due Date (EDD) / earliest-feasible dispatch that ignores Time-of-Use (TOU)
+              The <strong>Baseline (EDD) Dispatch</strong> models an unoptimized
+              Earliest Due Date dispatch that ignores Time-of-Use (TOU)
               electricity rates. The <strong>Proposed Schedule</strong> shifts
               flexible jobs into lower-tariff slots without cutting total kWh
               consumed or violating deadlines.
@@ -81,25 +86,25 @@ export function MethodologyDrawer({ isOpen, onClose }: MethodologyDrawerProps) {
           </section>
 
           <section className="space-y-1.5">
-            <h3 className="text-sm font-semibold text-slate-900">
+            <h3 className="text-sm font-semibold text-slate-950">
               3. Optimality Transparency
             </h3>
             <ul className="list-disc space-y-1 pl-4">
               <li>
-                <strong className="text-emerald-800">Proven Optimal:</strong>{' '}
+                <strong className="text-emerald-900">Proven Optimal:</strong>{' '}
                 Exact branch-and-bound search explored the entire feasible tree
                 within budget and proved no lower-cost valid schedule exists.
               </li>
               <li>
-                <strong className="text-amber-800">
+                <strong className="text-amber-900">
                   Heuristic Recommendation (Not Proven Optimal):
                 </strong>{' '}
-                The solver reached its deterministic node budget before proving
-                global optimality. The schedule is feasible and valid, but lower
-                cost alternatives might exist.
+                The solver reached its deterministic node or time budget before proving
+                global optimality. The schedule is feasible and valid, but lower-cost
+                alternatives might exist.
               </li>
               <li>
-                <strong className="text-rose-800">Infeasible:</strong> No valid
+                <strong className="text-rose-900">Infeasible:</strong> No valid
                 non-overlapping placement satisfies all constraints; review
                 Infeasibility Diagnostics to adjust deadlines, windows, or locks.
               </li>
@@ -107,7 +112,7 @@ export function MethodologyDrawer({ isOpen, onClose }: MethodologyDrawerProps) {
           </section>
 
           <section className="space-y-1.5">
-            <h3 className="text-sm font-semibold text-slate-900">
+            <h3 className="text-sm font-semibold text-slate-950">
               4. Locked &amp; Started Operations
             </h3>
             <p>
@@ -117,7 +122,29 @@ export function MethodologyDrawer({ isOpen, onClose }: MethodologyDrawerProps) {
             </p>
           </section>
 
-          <section className="rounded-lg border border-amber-200 bg-amber-50 p-3.5 text-amber-950">
+          <section className="space-y-1.5 rounded-lg border border-slate-200 bg-slate-50 p-3.5">
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-900">
+              5. Scope &amp; Unsupported Constraint Boundaries
+            </h3>
+            <ul className="list-disc space-y-1 pl-4 text-slate-700">
+              <li>
+                <strong>Single bottleneck machine only:</strong> Parallel lines,
+                multi-stage job routing, precedence graphs, and sequence-dependent
+                changeover times are not modeled.
+              </li>
+              <li>
+                <strong>Continuous non-splitting runs:</strong> Jobs cannot be
+                paused or split across planned downtime or closed plant hours.
+              </li>
+              <li>
+                <strong>Offline decision-support only:</strong> No live utility
+                pricing API, SCADA telemetry, MES, or PLC dispatch connection.
+                All edits, AI copilot previews, acceptances, and exports remain manual.
+              </li>
+            </ul>
+          </section>
+
+          <section className="rounded-lg border border-amber-300 bg-amber-50 p-3.5 text-amber-950">
             <h3 className="text-xs font-semibold uppercase tracking-wide">
               Sample Data &amp; Decision-Support Disclaimer
             </h3>

@@ -15,6 +15,7 @@ import {
   clearMask,
   compareStringsDeterministic,
   hasMaskConflict,
+  nowMs,
   solveFeasibilityBnB,
   type CandidatePlacement,
 } from './solverCore';
@@ -28,6 +29,7 @@ import {
 } from './validator';
 
 const DEFAULT_NODE_BUDGET = 500_000;
+const DEFAULT_TIME_BUDGET_MS = 2_500;
 const MUS_MAX_JOBS = 16;
 const MUS_SOLVER_BUDGET = 100_000;
 
@@ -35,12 +37,6 @@ interface FlexJobModel {
   job: JobInput;
   candidates: CandidatePlacement[];
   regret: number;
-}
-
-function nowMs(): number {
-  return typeof performance !== 'undefined' && typeof performance.now === 'function'
-    ? performance.now()
-    : Date.now();
 }
 
 function roundElapsedMs(startMs: number): number {
@@ -260,13 +256,19 @@ function findTightestContentionInterval(
   const sortedStarts = Array.from(startBounds).sort((a, b) => a - b);
   const sortedEnds = Array.from(endBounds).sort((a, b) => a - b);
 
+  const availPrefix = new Int32Array(horizonSlots + 1);
+  const freePrefix = new Int32Array(horizonSlots + 1);
+  for (let t = 0; t < horizonSlots; t++) {
+    availPrefix[t + 1] = availPrefix[t] + (availableMask[t] ? 1 : 0);
+    freePrefix[t + 1] = freePrefix[t] + (availableMask[t] && freeMask[t] ? 1 : 0);
+  }
+
   let bestInterval: {
     startSlot: number;
     endSlot: number;
     demand: number;
     supply: number;
     boundedJobIds: string[];
-    slots: number[];
     excess: number;
     width: number;
   } | null = null;
@@ -276,18 +278,8 @@ function findTightestContentionInterval(
       if (a >= b) {
         continue;
       }
-      let freeSupply = 0;
-      let totalAvailSupply = 0;
-      const slots: number[] = [];
-      for (let t = a; t < b; t++) {
-        if (availableMask[t]) {
-          totalAvailSupply++;
-          slots.push(t);
-          if (freeMask[t]) {
-            freeSupply++;
-          }
-        }
-      }
+      const totalAvailSupply = availPrefix[b] - availPrefix[a];
+      const freeSupply = freePrefix[b] - freePrefix[a];
 
       let flexDemand = 0;
       let fixedOverlapDemand = 0;
@@ -321,7 +313,6 @@ function findTightestContentionInterval(
             demand: flexDemand + fixedOverlapDemand,
             supply: totalAvailSupply,
             boundedJobIds,
-            slots,
             excess,
             width,
           };
@@ -330,7 +321,26 @@ function findTightestContentionInterval(
     }
   }
 
-  return bestInterval;
+  if (!bestInterval) {
+    return null;
+  }
+
+  const slots: number[] = [];
+  for (let t = bestInterval.startSlot; t < bestInterval.endSlot; t++) {
+    if (availableMask[t]) {
+      slots.push(t);
+    }
+  }
+
+  return {
+    startSlot: bestInterval.startSlot,
+    endSlot: bestInterval.endSlot,
+    demand: bestInterval.demand,
+    supply: bestInterval.supply,
+    boundedJobIds: bestInterval.boundedJobIds,
+    slots,
+    width: bestInterval.width,
+  };
 }
 
 function analyzeInfeasibility(
@@ -338,7 +348,8 @@ function analyzeInfeasibility(
   fixedJobs: JobInput[],
   flexJobs: JobInput[],
   availableMask: boolean[],
-  freeMask: boolean[]
+  freeMask: boolean[],
+  deadlineMs: number
 ): InfeasibilityReport {
   const details: InfeasibilityDetail[] = [];
   const horizonSlots = scenario.machine.horizonSlots;
@@ -385,7 +396,8 @@ function analyzeInfeasibility(
         withoutCandidate,
         freeMask,
         MUS_SOLVER_BUDGET,
-        false
+        false,
+        deadlineMs
       );
       if (!check.feasible && !check.budgetExhausted) {
         mus = withoutCandidate;
@@ -558,17 +570,22 @@ function buildInfeasibleResult(
 
 /**
  * Runs exact Branch-and-Bound tariff-cost schedule optimization with deterministic baseline,
- * optimality certification, bounded-budget heuristic fallback, and MUS infeasibility diagnostics.
+ * optimality certification, bounded node & wall-clock guards, and MUS infeasibility diagnostics.
  */
 export function optimizeSchedule(
   scenario: ScenarioData,
-  options?: { nodeBudget?: number }
+  options?: { nodeBudget?: number; timeBudgetMs?: number }
 ): OptimizationResult {
   const startMs = nowMs();
   const nodeBudget =
     options?.nodeBudget !== undefined && Number.isFinite(options.nodeBudget) && options.nodeBudget >= 0
       ? Math.floor(options.nodeBudget)
       : DEFAULT_NODE_BUDGET;
+  const timeBudgetMs =
+    options?.timeBudgetMs !== undefined && Number.isFinite(options.timeBudgetMs) && options.timeBudgetMs >= 0
+      ? options.timeBudgetMs
+      : DEFAULT_TIME_BUDGET_MS;
+  const deadlineMs = startMs + timeBudgetMs;
 
   // Step 1: Scenario validation
   const validationIssues = validateScenario(scenario);
@@ -669,7 +686,10 @@ export function optimizeSchedule(
   }
 
   // Step 4: Baseline computation
-  const baselineResult = computeBaseline(scenario, availableMask, { nodeBudget });
+  const baselineResult = computeBaseline(scenario, availableMask, {
+    nodeBudget,
+    deadlineMs,
+  });
   if (baselineResult.plan === null || baselineResult.assignment === null) {
     if (baselineResult.budgetExhausted) {
       return buildInfeasibleResult(
@@ -679,19 +699,25 @@ export function optimizeSchedule(
         startMs,
         false,
         [],
-        'Bounded Search Heuristic (Budget Exhausted)',
-        'Search node budget was exhausted before finding a feasible schedule or proving infeasibility.',
+        baselineResult.timeExhausted
+          ? 'Bounded Search Heuristic (Time Budget Reached)'
+          : 'Bounded Search Heuristic (Budget Exhausted)',
+        baselineResult.timeExhausted
+          ? `Search time budget (${Math.round(timeBudgetMs)} ms) was reached before finding a feasible schedule or proving infeasibility.`
+          : 'Search node budget was exhausted before finding a feasible schedule or proving infeasibility.',
         {
-          summary: `Search budget of ${nodeBudget} nodes exhausted without finding a feasible schedule.`,
+          summary: baselineResult.timeExhausted
+            ? `Search time budget of ${Math.round(timeBudgetMs)} ms reached without finding a feasible schedule.`
+            : `Search budget of ${nodeBudget} nodes exhausted without finding a feasible schedule.`,
           details: [
             {
               code: 'search_budget_exhausted',
               title: 'Search budget exhausted before proving feasibility',
-              description: `Explored ${baselineResult.nodesExplored} of ${nodeBudget} allowed search nodes without locating a valid non-overlapping assignment.`,
+              description: `Explored ${baselineResult.nodesExplored} of ${nodeBudget} allowed search nodes (${roundElapsedMs(startMs)} ms) without locating a valid non-overlapping assignment.`,
               affectedJobIds: flexJobs.map((j) => j.id),
               conflictingSlots: [],
               suggestedFix:
-                'Increase nodeBudget, widen tight job windows, or lock high-priority jobs to narrow the search space.',
+                'Increase nodeBudget or timeBudgetMs, widen tight job windows, or lock high-priority jobs to narrow the search space.',
             },
           ],
         }
@@ -703,7 +729,8 @@ export function optimizeSchedule(
       fixedJobs,
       flexJobs,
       availableMask,
-      freeMask
+      freeMask,
+      deadlineMs
     );
     return buildInfeasibleResult(
       scenario,
@@ -799,6 +826,7 @@ export function optimizeSchedule(
   // Step 5: Exact Branch-and-Bound search
   let totalNodesExplored = baselineResult.nodesExplored;
   let budgetExhausted = false;
+  let timeExhausted = false;
 
   if (n > 0) {
     const remainingBudget = Math.max(0, nodeBudget - baselineResult.nodesExplored);
@@ -838,6 +866,15 @@ export function optimizeSchedule(
 
       if (depth === n) {
         recordLeaf(currentCost, currentStarts);
+        return;
+      }
+
+      if (
+        (costNodesExplored === 0 || (costNodesExplored & 255) === 0) &&
+        nowMs() >= deadlineMs
+      ) {
+        budgetExhausted = true;
+        timeExhausted = true;
         return;
       }
 
@@ -906,10 +943,11 @@ export function optimizeSchedule(
         return;
       }
 
-      const branchCands = chosenCompat.slice();
+      // `assigned[chosenIdx] = 1` ensures child DFS frames never read or clear `compatibleLists[chosenIdx]`.
+      assigned[chosenIdx] = 1;
+      const branchCands = chosenCompat;
       const otherLb = lbSum - branchCands[0].rawCost;
       const jobDur = models[chosenIdx].job.duration;
-      assigned[chosenIdx] = 1;
 
       for (let k = 0; k < branchCands.length; k++) {
         if (budgetExhausted) {
@@ -954,10 +992,14 @@ export function optimizeSchedule(
   const optimalityStatus = exhaustive ? 'proven_optimal' : 'heuristic_recommendation';
   const algorithmName = exhaustive
     ? 'Exact Branch-and-Bound'
-    : 'Bounded Search Heuristic (Exact Node Budget Reached)';
+    : timeExhausted
+      ? 'Bounded Search Heuristic (Time Budget Reached)'
+      : 'Bounded Search Heuristic (Exact Node Budget Reached)';
   const algorithmNotes = exhaustive
     ? `Exhaustive Branch-and-Bound with MRV ordering and admissible tariff lower bounds proved global cost optimality across ${totalNodesExplored} explored node(s).`
-    : `Search stopped at node budget (${nodeBudget} nodes) and returned the best verified feasible schedule found; global optimality is not guaranteed.`;
+    : timeExhausted
+      ? `Search stopped at wall-clock time guard (${Math.round(timeBudgetMs)} ms, ${totalNodesExplored} node(s) explored) and returned the best verified feasible schedule found; global optimality is not guaranteed.`
+      : `Search stopped at node budget (${nodeBudget} nodes) and returned the best verified feasible schedule found; global optimality is not guaranteed.`;
 
   const proposedLabel = exhaustive
     ? 'EnergyShift Optimized (Proven Optimal)'

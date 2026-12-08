@@ -182,6 +182,7 @@ export function EnergyShiftWorkspace({
   );
 
   const updateScenario = (updater: (prev: ScenarioData) => ScenarioData) => {
+    setAppliedCopilotSummary(null);
     setScenario((prev) => {
       const next = updater(prev);
       return {
@@ -274,6 +275,7 @@ export function EnergyShiftWorkspace({
     setPersistedFingerprint(currentFingerprint);
     setAcceptedHistory(nextHistory);
     setActiveAcceptedRecord(record);
+    setAppliedCopilotSummary(null);
     showToast(
       `Schedule accepted & logged (${formatCurrency(
         acceptedCost,
@@ -411,9 +413,9 @@ export function EnergyShiftWorkspace({
                     </span>
                   )}
                 </div>
-                <p className="text-xs text-slate-500">
+                <p className="text-xs text-slate-600">
                   Bottleneck Machine Energy-Cost Scheduler · Supervisor Decision
-                  Support
+                  Support (No Live MES/PLC Connection)
                 </p>
               </div>
             </div>
@@ -433,7 +435,7 @@ export function EnergyShiftWorkspace({
                 name="scenario-preset-select"
                 value={scenario.id}
                 onChange={(e) => handleSelectPreset(e.target.value)}
-                className="min-w-0 flex-1 truncate rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-900 focus:border-sky-500 focus:outline-none sm:flex-initial"
+                className="min-w-0 flex-1 truncate rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-900 focus:border-sky-600 sm:flex-initial"
               >
                 {!isPresetKnown && (
                   <option value={scenario.id}>{scenario.name} (Custom)</option>
@@ -596,7 +598,7 @@ export function EnergyShiftWorkspace({
                 type="button"
                 onClick={handleAcceptSchedule}
                 disabled={!result.feasible || !result.proposed}
-                className="rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700 disabled:bg-slate-300"
+                className="rounded-md bg-emerald-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-800 disabled:bg-slate-200 disabled:text-slate-600"
               >
                 Re-Accept Schedule
               </button>
@@ -604,9 +606,84 @@ export function EnergyShiftWorkspace({
           </div>
         )}
 
+        {/* 5-Step Operational Workflow Status Bar */}
+        <section
+          aria-label="Operational workflow status"
+          className="flex flex-col gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs shadow-xs lg:flex-row lg:items-center lg:justify-between"
+        >
+          <ol className="flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-slate-700">
+            <li className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5">
+              1. Configure Jobs &amp; Tariffs
+            </li>
+            <li aria-hidden="true" className="text-slate-400">
+              /
+            </li>
+            <li className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5">
+              2. Compare Baseline vs. Proposed
+            </li>
+            <li aria-hidden="true" className="text-slate-400">
+              /
+            </li>
+            <li className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5">
+              3. Inspect Cost &amp; Tradeoffs
+            </li>
+            <li aria-hidden="true" className="text-slate-400">
+              /
+            </li>
+            <li
+              className={`rounded border px-2 py-0.5 ${
+                appliedCopilotSummary
+                  ? 'border-indigo-300 bg-indigo-50 font-semibold text-indigo-950'
+                  : 'border-slate-200 bg-slate-50'
+              }`}
+            >
+              4. Review Copilot Proposal
+            </li>
+            <li aria-hidden="true" className="text-slate-400">
+              /
+            </li>
+            <li
+              className={`rounded border px-2 py-0.5 ${
+                activeAcceptedRecord && !isModifiedSinceAcceptance && result.feasible
+                  ? 'border-emerald-300 bg-emerald-50 font-semibold text-emerald-950'
+                  : 'border-slate-200 bg-slate-50'
+              }`}
+            >
+              5. Manual Accept &amp; Export
+            </li>
+          </ol>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+              State:
+            </span>
+            {!result.feasible ? (
+              <span className="rounded border border-rose-300 bg-rose-100 px-2 py-0.5 text-[11px] font-bold text-rose-950">
+                Infeasible — Blocked
+              </span>
+            ) : isModifiedSinceAcceptance ? (
+              <span className="rounded border border-amber-400 bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-950">
+                Modified Since Acceptance — Re-Accept Required
+              </span>
+            ) : activeAcceptedRecord ? (
+              <span className="rounded border border-emerald-400 bg-emerald-100 px-2 py-0.5 text-[11px] font-bold text-emerald-950">
+                Accepted Schedule (Verified Match)
+              </span>
+            ) : appliedCopilotSummary ? (
+              <span className="rounded border border-indigo-400 bg-indigo-100 px-2 py-0.5 text-[11px] font-bold text-indigo-950">
+                Applied Working Scenario (Not Accepted)
+              </span>
+            ) : (
+              <span className="rounded border border-slate-300 bg-slate-100 px-2 py-0.5 text-[11px] font-bold text-slate-900">
+                Working Draft (Pending Acceptance)
+              </span>
+            )}
+          </div>
+        </section>
+
         {/* Scenario Description Bar */}
         {scenario.description && (
-          <div className="flex flex-col gap-1 rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-600 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex flex-col gap-1 rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-700 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <span className="font-semibold text-slate-900">
                 {scenario.name}:
@@ -698,6 +775,7 @@ export function EnergyShiftWorkspace({
           acceptedHistory={acceptedHistory}
           isModifiedSinceAcceptance={isModifiedSinceAcceptance}
           hasUnsavedChanges={hasUnsavedChanges}
+          hasAppliedCopilotChanges={appliedCopilotSummary !== null}
           lastCalculatedMeta={lastCalculatedMeta}
           onRecalculate={handleRecalculate}
           onSaveLocally={handleSaveLocally}
