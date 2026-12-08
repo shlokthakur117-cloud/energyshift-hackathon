@@ -444,6 +444,47 @@ describe('Scenario Copilot Patching & API Route', () => {
         retrySuccessJson.warnings?.some((w) => w.includes('gemini-3.5-flash-lite'))
       ).toBe(true);
 
+      // A structurally valid Gemini response can still shift an explicit
+      // tariff endpoint by one slot. Reject it and recover with exact parsing.
+      mockInteractionsCreate.mockReset();
+      mockInteractionsCreate.mockResolvedValueOnce({
+        output_text: JSON.stringify({
+          status: 'proposal',
+          summary: 'Set tariff 16:00 - 20:00 to $0.50/kWh',
+          explanation: 'Updates the requested tariff range.',
+          operations: [
+            {
+              type: 'update_tariff_range',
+              startSlot: 16,
+              endSlot: 19,
+              pricePerKwh: 0.5,
+              tier: 'peak',
+            },
+          ],
+          warnings: [],
+        }),
+      });
+      const boundaryMismatchReq = new Request('http://localhost/api/copilot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '10.0.1.7' },
+        body: JSON.stringify({
+          prompt: 'Set the tariff from 16:00 to 20:00 to $0.50 per kWh.',
+          scenario,
+        }),
+      });
+      const boundaryMismatchRes = await copilotPost(boundaryMismatchReq);
+      const boundaryMismatchJson =
+        (await boundaryMismatchRes.json()) as CopilotResponse;
+      expect(boundaryMismatchJson.ok).toBe(true);
+      expect(boundaryMismatchJson.source).toBe('deterministic-fallback');
+      expect(boundaryMismatchJson.proposal?.operations[0]).toMatchObject({
+        type: 'update_tariff_range',
+        startSlot: 16,
+        endSlot: 20,
+        pricePerKwh: 0.5,
+      });
+      expect(boundaryMismatchJson.warnings?.[0]).toMatch(/deterministic parser/i);
+
       // B. Primary 503 AND single retry 503 -> capped at 2 calls, falls back deterministically
       mockInteractionsCreate.mockReset();
       mockInteractionsCreate

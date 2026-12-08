@@ -336,6 +336,28 @@ export async function POST(
       prompt
     );
     if (!validated.ok) {
+      const fallback = validated.error.startsWith(
+        'Gemini tariff proposal did not match the explicit request.'
+      )
+        ? parseScenarioPatchDeterministic(prompt, scenario)
+        : null;
+      if (fallback?.ok && fallback.proposal) {
+        const fallbackWarning = `Gemini's proposal did not pass request validation (${validated.error}); used the deterministic parser instead.`;
+        const warnings = [fallbackWarning, ...fallback.proposal.warnings];
+        return NextResponse.json(
+          {
+            ok: true,
+            source: 'deterministic-fallback',
+            proposal: {
+              ...fallback.proposal,
+              warnings,
+            },
+            warnings,
+          },
+          { headers: rateHeaders }
+        );
+      }
+
       return NextResponse.json(
         {
           ok: false,

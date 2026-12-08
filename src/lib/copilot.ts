@@ -975,7 +975,44 @@ export function parseAndValidateModelCopilotJson(
         'Malformed model output: Gemini did not return valid JSON matching the copilot schema.',
     };
   }
-  return validateCopilotPayload(parsed, scenario, originalPrompt);
+  const validated = validateCopilotPayload(parsed, scenario, originalPrompt);
+  if (!validated.ok) return validated;
+
+  // Explicit tariff ranges are easy for an LLM to shift by one slot even when
+  // its explanation sounds correct. Compare its range and rate against the
+  // deterministic parser before allowing the proposal into the review UI.
+  const explicitTariff = parseScenarioPatchDeterministic(
+    originalPrompt,
+    scenario
+  );
+  if (explicitTariff.ok && explicitTariff.proposal) {
+    const expectedTariffOps = explicitTariff.proposal.operations.filter(
+      (operation): operation is CopilotUpdateTariffRangeOp =>
+        operation.type === 'update_tariff_range'
+    );
+    if (expectedTariffOps.length === 1) {
+      const actualTariffOps = validated.proposal.operations.filter(
+        (operation): operation is CopilotUpdateTariffRangeOp =>
+          operation.type === 'update_tariff_range'
+      );
+      const expected = expectedTariffOps[0];
+      const actual = actualTariffOps.length === 1 ? actualTariffOps[0] : null;
+      if (
+        !actual ||
+        actual.startSlot !== expected.startSlot ||
+        actual.endSlot !== expected.endSlot ||
+        actual.pricePerKwh !== expected.pricePerKwh ||
+        actual.tier !== expected.tier
+      ) {
+        return {
+          ok: false,
+          error: `Gemini tariff proposal did not match the explicit request. Expected slots [${expected.startSlot}, ${expected.endSlot}) at ${expected.pricePerKwh}/kWh.`,
+        };
+      }
+    }
+  }
+
+  return validated;
 }
 
 /**
